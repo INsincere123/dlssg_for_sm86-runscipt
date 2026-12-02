@@ -599,7 +599,12 @@ fn engine_run(parsed: &Arguments) -> Result<u8, Failure> {
     write_engine_result(
         parsed,
         handoff::Outcome::Completed {
-            message: "会话已结束，部署已恢复。".to_owned(),
+            message: if summary.retained {
+                "游戏已退出，部署已保留。需要撤销时请点「恢复原状」。"
+            } else {
+                "会话已结束，部署已恢复。"
+            }
+            .to_owned(),
         },
         &summary.to_json(),
     )?;

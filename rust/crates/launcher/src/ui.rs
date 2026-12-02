@@ -6,6 +6,7 @@
 use eframe::egui;
 use launcher_core::preferences::{GameProfile, Preferences};
 use launcher_core::quality::EngineHost;
+use launcher_core::session::WUTHERING_RESTART_GRACE_SECONDS;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
@@ -16,7 +17,7 @@ use std::time::Instant;
 use crate::add_game::AddGameState;
 use crate::handoff::{self, Command, Event, Outcome, Pending, Request};
 use crate::scan::{self, Catalog, CatalogEntry, InstalledGame, RendererReview};
-use crate::settings_form::{SettingsForm, SettingsView};
+use crate::settings_form::{SettingsForm, SettingsView, WUTHERING_RESTART_GRACE_RANGE};
 use crate::tray::{ExitAction, GuiCommand, GuiExit, GuiMessage};
 use crate::view_model::{GameStatus, LauncherView};
 
@@ -2122,6 +2123,7 @@ impl LauncherApp {
                                 SettingsView::Quality => self.draw_quality(ui, &mut form),
                                 SettingsView::Engine => self.draw_draft_engine(ui, &mut form),
                                 SettingsView::Paths => self.draw_paths(ui, &mut form),
+                                SettingsView::Advanced => Self::draw_advanced(ui, &mut form),
                             });
                         });
                 });
@@ -2141,6 +2143,35 @@ impl LauncherApp {
         } else {
             self.draft_detection = None;
         }
+    }
+
+    fn draw_advanced(ui: &mut egui::Ui, form: &mut SettingsForm) {
+        form.dirty |= ui
+            .checkbox(&mut form.keep_deployment_on_exit, "游戏退出后保留部署")
+            .changed();
+        ui.label("游戏退出后可从原入口再次启动。要撤销部署、重新部署或修改配置，请先在游戏列表点「恢复原状」。");
+
+        if form.game_id != "wuthering" {
+            return;
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("热重启等待时间");
+            if let Some(seconds) = form.wuthering_restart_grace_seconds.as_mut() {
+                form.dirty |= ui
+                    .add(
+                        egui::DragValue::new(seconds)
+                            .range(WUTHERING_RESTART_GRACE_RANGE)
+                            .clamp_existing_to_range(false)
+                            .suffix(" 秒"),
+                    )
+                    .changed();
+            } else if ui.button("启用热重启等待").clicked() {
+                form.wuthering_restart_grace_seconds = Some(WUTHERING_RESTART_GRACE_SECONDS);
+                form.dirty = true;
+            }
+        });
+        ui.label("游戏退出后，在这段时间内重新启动会继续使用本次部署。默认 10 秒。");
     }
 
     fn draw_paths(&mut self, ui: &mut egui::Ui, form: &mut SettingsForm) {
@@ -3131,7 +3162,7 @@ mod tests {
     }
 
     #[test]
-    fn game_list_hides_paths_and_configuration_renders_all_four_tabs() {
+    fn configuration_renders_all_tabs_and_shows_restart_grace_only_for_wuthering() {
         let (root, mut app) = fixture("configuration-render");
         let context = egui::Context::default();
         let frames = |app: &mut LauncherApp| {
@@ -3161,6 +3192,22 @@ mod tests {
             paths.contains("渲染 EXE") && paths.contains("启动入口"),
             "{paths}"
         );
+
+        app.settings.as_mut().unwrap().view = SettingsView::Advanced;
+        let generic = frames(&mut app);
+        assert!(generic.contains("游戏退出后保留部署"), "{generic}");
+        assert!(!generic.contains("热重启等待时间"), "{generic}");
+
+        app.persist_profile(GameProfile::new(
+            "wuthering",
+            "鸣潮",
+            root.0.join("wuthering"),
+        ))
+        .unwrap();
+        app.open_settings("wuthering", SettingsView::Advanced);
+        let wuthering = frames(&mut app);
+        assert!(wuthering.contains("热重启等待时间"), "{wuthering}");
+        assert!(wuthering.contains("10 秒"), "{wuthering}");
     }
 
     #[test]

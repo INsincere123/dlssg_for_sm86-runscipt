@@ -26,12 +26,16 @@
 //! 代理与画质档位**不属于**这 12 个键：它们存在偏好里（`proxy_index` / `quality_tier`），
 //! 由本模块一并搬运，因此界面只跟一个结构打交道。
 
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
 use launcher_core::preferences::GameProfile;
 use launcher_core::quality::{EngineHost, QualityTier};
 use launcher_core::resources::PROXY_NAMES;
+use launcher_core::session::SessionPolicy;
 use launcher_core::settings::{EngineKind, Preset, RuntimeMode, Settings, SuperResolutionMode};
+
+pub(crate) const WUTHERING_RESTART_GRACE_RANGE: RangeInclusive<u64> = 1..=3600;
 
 /// 单款游戏配置窗口的标签页。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -43,10 +47,17 @@ pub enum SettingsView {
     Quality,
     Engine,
     Paths,
+    Advanced,
 }
 
 impl SettingsView {
-    pub const ALL: [Self; 4] = [Self::FrameGen, Self::Quality, Self::Engine, Self::Paths];
+    pub const ALL: [Self; 5] = [
+        Self::FrameGen,
+        Self::Quality,
+        Self::Engine,
+        Self::Paths,
+        Self::Advanced,
+    ];
 
     pub fn title(self) -> &'static str {
         match self {
@@ -54,6 +65,7 @@ impl SettingsView {
             Self::Quality => "画质",
             Self::Engine => "引擎",
             Self::Paths => "路径",
+            Self::Advanced => "高级",
         }
     }
 }
@@ -108,6 +120,8 @@ pub struct SettingsForm {
     pub proxy_lock: Option<String>,
     pub config_directory: String,
     pub deploy_engine_ini: bool,
+    pub keep_deployment_on_exit: bool,
+    pub wuthering_restart_grace_seconds: Option<u64>,
     /// 最近一次校验失败的原因；`None` 表示无错。
     pub error: Option<String>,
     /// 是否有未保存的修改。
@@ -132,6 +146,8 @@ impl SettingsForm {
             proxy_lock: None,
             config_directory: String::new(),
             deploy_engine_ini: true,
+            keep_deployment_on_exit: false,
+            wuthering_restart_grace_seconds: None,
             error: None,
             dirty: false,
         }
@@ -156,6 +172,8 @@ impl SettingsForm {
         form.proxy_lock = proxy_lock;
         form.config_directory = profile.config_dir.clone().unwrap_or_default();
         form.deploy_engine_ini = profile.deploy_engine_ini;
+        form.keep_deployment_on_exit = profile.keep_deployment_on_exit;
+        form.wuthering_restart_grace_seconds = wuthering_restart_grace_seconds(profile);
         form.custom_ini_path = profile
             .config_source
             .clone()
@@ -222,6 +240,7 @@ impl SettingsForm {
             SettingsView::Quality => self.quality_paths(root).map(|_| ()),
             SettingsView::Engine => Ok(()),
             SettingsView::Paths => self.validate_paths(),
+            SettingsView::Advanced => self.changed_wuthering_restart_grace().map(|_| ()),
         };
         self.error = result.err();
         self.error.is_none()
@@ -448,6 +467,8 @@ impl SettingsForm {
             original.settings.as_ref().cloned().unwrap_or_default() != self.settings;
         let render_changed = draft.render_executable != original.render_executable;
         let launch_changed = draft.launch_override != original.launch_override;
+        let recovery_changed = self.keep_deployment_on_exit != original.keep_deployment_on_exit;
+        let restart_grace = self.changed_wuthering_restart_grace()?;
         let engine_changed = draft.engine_host != original.engine_host || render_changed;
         let quality_changed = self.quality_tier
             != QualityTier::from_text(&original.quality_tier).unwrap_or_default()
@@ -460,6 +481,8 @@ impl SettingsForm {
             || settings_changed
             || render_changed
             || launch_changed
+            || recovery_changed
+            || restart_grace.is_some()
             || engine_changed
             || quality_changed
         {
@@ -490,6 +513,12 @@ impl SettingsForm {
         if launch_changed {
             updated.launch_override = draft.launch_override;
         }
+        if recovery_changed {
+            updated.keep_deployment_on_exit = self.keep_deployment_on_exit;
+        }
+        if let Some(seconds) = restart_grace {
+            updated.session_policy = Some(format!("hot-restart:{seconds}"));
+        }
         if engine_changed {
             updated.engine_host = draft.engine_host;
         }
@@ -501,6 +530,27 @@ impl SettingsForm {
         }
         *profile = updated;
         Ok(())
+    }
+
+    fn changed_wuthering_restart_grace(&self) -> Result<Option<u64>, String> {
+        let Some(original) = self
+            .original
+            .as_deref()
+            .filter(|profile| profile.id == "wuthering")
+        else {
+            return Ok(None);
+        };
+        let seconds = self
+            .wuthering_restart_grace_seconds
+            .filter(|&seconds| Some(seconds) != wuthering_restart_grace_seconds(original));
+        if seconds.is_some_and(|seconds| !WUTHERING_RESTART_GRACE_RANGE.contains(&seconds)) {
+            return Err(format!(
+                "热重启等待时间须为 {}–{} 秒。",
+                WUTHERING_RESTART_GRACE_RANGE.start(),
+                WUTHERING_RESTART_GRACE_RANGE.end()
+            ));
+        }
+        Ok(seconds)
     }
 
     fn quality_paths(&self, root: &Path) -> Result<(PathBuf, PathBuf), String> {
@@ -529,6 +579,16 @@ impl SettingsForm {
             return Err("配置源不能使用游戏原件 Engine.ini。".to_owned());
         }
         Ok((path, directory))
+    }
+}
+
+fn wuthering_restart_grace_seconds(profile: &GameProfile) -> Option<u64> {
+    if profile.id != "wuthering" {
+        return None;
+    }
+    match crate::engine::policy_from_profile(&profile.id, profile.session_policy.as_deref()) {
+        SessionPolicy::HotRestart { grace } => Some(grace.as_secs()),
+        SessionPolicy::FirstExit | SessionPolicy::WaitAllTargets => None,
     }
 }
 
@@ -900,6 +960,67 @@ mod tests {
             Some(r"D:\root\配置\鸣潮\Engine.ini"),
             "帧生成视图不能改画质配置源"
         );
+    }
+
+    #[test]
+    fn advanced_recovery_setting_defaults_off_and_round_trips_per_game() {
+        let mut profile: GameProfile =
+            serde_json::from_str(r#"{"id":"fixture","name":"夹具"}"#).unwrap();
+        let mut form = SettingsForm::from_profile(SettingsView::Advanced, &profile, None);
+        assert!(!form.keep_deployment_on_exit);
+        form.keep_deployment_on_exit = true;
+
+        form.proxy_lock = Some("请先恢复原状".to_owned());
+        assert!(form.apply_to_profile(&mut profile, Path::new(".")).is_err());
+        assert!(!profile.keep_deployment_on_exit);
+
+        form.proxy_lock = None;
+        form.apply_to_profile(&mut profile, Path::new(".")).unwrap();
+        let saved = serde_json::to_string(&profile).unwrap();
+        let reopened = serde_json::from_str(&saved).unwrap();
+        let reopened = SettingsForm::from_profile(SettingsView::Advanced, &reopened, None);
+        assert!(reopened.keep_deployment_on_exit);
+    }
+
+    #[test]
+    fn wuthering_restart_grace_saves_in_the_existing_session_policy() {
+        let root = Path::new(".");
+        let mut profile = GameProfile::new("wuthering", "鸣潮", root.to_path_buf());
+        let mut form = SettingsForm::from_profile(SettingsView::Advanced, &profile, None);
+        assert_eq!(form.wuthering_restart_grace_seconds, Some(10));
+
+        form.wuthering_restart_grace_seconds = Some(3601);
+        assert!(!form.validate(root));
+        assert!(form.apply_to_profile(&mut profile, root).is_err());
+        assert_eq!(profile.session_policy, None);
+
+        form.wuthering_restart_grace_seconds = Some(25);
+        form.proxy_lock = Some("请先恢复原状".to_owned());
+        assert!(form.apply_to_profile(&mut profile, root).is_err());
+        form.proxy_lock = None;
+        form.apply_to_profile(&mut profile, root).unwrap();
+        assert_eq!(profile.session_policy.as_deref(), Some("hot-restart:25"));
+        let reopened = SettingsForm::from_profile(SettingsView::Advanced, &profile, None);
+        assert_eq!(reopened.wuthering_restart_grace_seconds, Some(25));
+    }
+
+    #[test]
+    fn saving_advanced_preserves_existing_session_policies_without_a_grace_edit() {
+        let root = Path::new(".");
+        for (id, policy, seconds) in [
+            ("wuthering", "hot-restart:4000", Some(4000)),
+            ("wuthering", "first-exit", None),
+            ("nte", "first-exit", None),
+            ("steam-42", "wait-all", None),
+        ] {
+            let mut profile = GameProfile::new(id, id, root.to_path_buf());
+            profile.session_policy = Some(policy.to_owned());
+            let mut form = SettingsForm::from_profile(SettingsView::Advanced, &profile, None);
+            assert_eq!(form.wuthering_restart_grace_seconds, seconds);
+            form.keep_deployment_on_exit = true;
+            form.apply_to_profile(&mut profile, root).unwrap();
+            assert_eq!(profile.session_policy.as_deref(), Some(policy));
+        }
     }
 
     #[test]

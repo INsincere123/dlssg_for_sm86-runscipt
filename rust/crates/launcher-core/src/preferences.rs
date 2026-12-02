@@ -67,6 +67,9 @@ pub struct GameProfile {
     /// 会话策略：`first-exit` / `wait-all` / `hot-restart:<秒>`；为空时按 id 推断。
     #[serde(default)]
     pub session_policy: Option<String>,
+    /// 已核验的游戏会话结束后保留部署，供手动恢复。
+    #[serde(default)]
+    pub keep_deployment_on_exit: bool,
     /// 渲染 EXE 相对游戏目录的路径（`Binaries\Win64\Game-Win64-Shipping.exe`）。
     #[serde(default)]
     pub render_executable: Option<String>,
@@ -116,6 +119,7 @@ impl GameProfile {
             config_dir: None,
             deploy_engine_ini: true,
             session_policy: None,
+            keep_deployment_on_exit: false,
             render_executable: None,
             settings: None,
         }

@@ -569,12 +569,99 @@ fn launch_wait_and_restore_a_fake_game() {
 }
 
 #[test]
+fn game_exit_can_keep_deployment_until_manual_restore() {
+    let _guard = SESSION_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    wait_for_free_session();
+    let (root, preferences) = engine_fixture("keep-deployment");
+    let probe_link = root.join("privilege-probe.dll");
+    match std::os::windows::fs::symlink_file(root.join("version.dll"), &probe_link) {
+        Ok(()) => std::fs::remove_file(&probe_link).unwrap(),
+        Err(error) if error.raw_os_error() == Some(1314) => {
+            eprintln!("跳过：当前环境不能创建 Windows 符号链接");
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        Err(error) => panic!("无法探测符号链接权限：{error}"),
+    }
+    let render = root.join("game/Project/Binaries/Win64");
+    std::fs::copy(binary(), render.join("Game-Win64-Shipping.exe")).unwrap();
+    let mut prefs = launcher_core::preferences::load(&preferences).unwrap();
+    let profile = &mut prefs.games[0];
+    profile.keep_deployment_on_exit = true;
+    profile.launch_arguments = Some(
+        ["--engine", "check", "--sleep-ms", "5000"]
+            .map(String::from)
+            .to_vec(),
+    );
+    launcher_core::preferences::save(&preferences, &prefs).unwrap();
+    let report = root.join("run.json");
+    let invoke = |action: &str| {
+        Command::new(binary())
+            .args(["--engine", action, "--game", "fixture", "--root"])
+            .arg(&root)
+            .arg("--preferences")
+            .arg(&preferences)
+            .arg("--report")
+            .arg(&report)
+            .status()
+            .unwrap()
+    };
+    let status = invoke("run");
+    let text = std::fs::read_to_string(&report).unwrap();
+    assert!(status.success(), "{text}");
+    assert!(
+        text.contains("session:GameExited") && text.contains("\"retained\": true"),
+        "{text}"
+    );
+    assert!(text.contains("\"restored\": false"), "{text}");
+
+    let (record_path, journal) = launcher_core::journal_store::load_for_game(&root, "fixture")
+        .unwrap()
+        .unwrap();
+    let engine = PathBuf::from(journal.engine);
+    let runtime = PathBuf::from(journal.runtime);
+    let backup = PathBuf::from(journal.backup);
+    assert_eq!(runtime.parent(), record_path.parent());
+    assert_eq!(backup.parent(), engine.parent());
+    assert_eq!(std::fs::read(&backup).unwrap(), b"original=\r\n");
+    assert!(render.join("version.dll").is_symlink());
+    let diagnostic = std::fs::read_link(render.join("dlssg_sm86.ini")).unwrap();
+    assert_eq!(diagnostic.parent(), record_path.parent());
+    assert!(engine.is_symlink());
+
+    let status = invoke("restore");
+    let text = std::fs::read_to_string(&report).unwrap();
+    assert!(status.success(), "{text}");
+    assert_eq!(std::fs::read(&engine).unwrap(), b"original=\r\n");
+    assert!(!engine.is_symlink());
+    for path in [
+        record_path,
+        runtime,
+        diagnostic,
+        backup,
+        render.join("version.dll"),
+    ] {
+        assert!(
+            std::fs::symlink_metadata(&path).is_err(),
+            "残留：{}",
+            path.display()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn failed_direct_launch_waits_until_user_cancels_and_restores() {
     let _guard = SESSION_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     wait_for_free_session();
     let (root, preferences) = engine_fixture("manual-fallback");
+    let mut prefs = launcher_core::preferences::load(&preferences).unwrap();
+    prefs.games[0].keep_deployment_on_exit = true;
+    launcher_core::preferences::save(&preferences, &prefs).unwrap();
     let probe_link = root.join("privilege-probe.dll");
     match std::os::windows::fs::symlink_file(root.join("version.dll"), &probe_link) {
         Ok(()) => std::fs::remove_file(&probe_link).unwrap(),

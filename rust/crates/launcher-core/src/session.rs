@@ -18,6 +18,7 @@ use crate::ops::{ProcessEntry, ProcessProbe};
 use crate::path::PathContext;
 
 const PROCESS_PATH_RECHECK_WINDOW: Duration = Duration::from_secs(5);
+pub const WUTHERING_RESTART_GRACE_SECONDS: u64 = 10;
 
 /// 可验证的进程目标。进程名仅用于标记路径不可读的候选。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -151,7 +152,7 @@ impl SessionPolicy {
     /// 鸣潮的默认热重启窗口。
     pub fn wuthering() -> Self {
         SessionPolicy::HotRestart {
-            grace: Duration::from_secs(10),
+            grace: Duration::from_secs(WUTHERING_RESTART_GRACE_SECONDS),
         }
     }
 

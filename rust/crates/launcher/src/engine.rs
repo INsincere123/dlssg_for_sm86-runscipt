@@ -84,9 +84,9 @@ pub struct RunPlan {
     pub engine_path: PathBuf,
     /// 明文配置源。
     pub engine_source: PathBuf,
-    /// 诊断 INI（`dlssg_sm86.ini`）的运行时副本（`%TEMP%`）。
+    /// 诊断 INI（`dlssg_sm86.ini`）的运行时副本。
     pub runtime_path: PathBuf,
-    /// `Engine.ini` 的只读副本（`%TEMP%`，与诊断 INI 分开）。
+    /// `Engine.ini` 的只读副本，与诊断 INI 分开。
     pub engine_runtime_path: PathBuf,
     pub backup_path: PathBuf,
     /// 部署记录位置。
@@ -103,6 +103,7 @@ pub struct RunPlan {
     pub launch_uri: Option<String>,
     /// 档案里声明的会话策略文本。
     pub session_policy: Option<String>,
+    pub keep_deployment_on_exit: bool,
 }
 
 /// 平台相关的输入（真实路径来自注册表/环境变量，测试里注入假值）。
@@ -264,6 +265,25 @@ pub fn plan(profile: &GameProfile, paths: &PlatformPaths) -> Result<RunPlan> {
         }
     }
 
+    let engine_path = match (&profile.config_dir, deploy_engine) {
+        (Some(directory), true) => PathBuf::from(directory.trim()).join("Engine.ini"),
+        _ => PathBuf::new(),
+    };
+    // 保留部署可能跨重启，运行时副本放在状态目录；原件备份与原件同卷，以便原子移动。
+    let state_directory = paths
+        .launcher_root
+        .join(&journal_relative)
+        .with_file_name("");
+    let runtime_directory = if profile.keep_deployment_on_exit {
+        &state_directory
+    } else {
+        &paths.temp_directory
+    };
+    let backup_path = if profile.keep_deployment_on_exit && deploy_engine {
+        engine_path.with_file_name(format!("Engine.ini.{stem}.bak"))
+    } else {
+        runtime_directory.join(format!("{stem}.bak.ini"))
+    };
     Ok(RunPlan {
         game_id: profile.id.clone(),
         game_name: profile.name.clone(),
@@ -276,16 +296,11 @@ pub fn plan(profile: &GameProfile, paths: &PlatformPaths) -> Result<RunPlan> {
         render_executable: render_executable.clone(),
         render_directory: render_directory.clone(),
         project_directory: project_directory.clone(),
-        engine_path: match (&profile.config_dir, deploy_engine) {
-            (Some(directory), true) if !directory.trim().is_empty() => {
-                PathBuf::from(directory.trim()).join("Engine.ini")
-            }
-            _ => PathBuf::new(),
-        },
+        engine_path,
         engine_source,
-        runtime_path: paths.temp_directory.join(format!("{stem}.ini")),
-        engine_runtime_path: paths.temp_directory.join(format!("{stem}-engine.ini")),
-        backup_path: paths.temp_directory.join(format!("{stem}.bak.ini")),
+        runtime_path: runtime_directory.join(format!("{stem}.ini")),
+        engine_runtime_path: runtime_directory.join(format!("{stem}-engine.ini")),
+        backup_path,
         journal_path,
         proxy_index: profile.proxy_index,
         proxy_relative: proxy.relative().to_string_lossy().into_owned(),
@@ -295,6 +310,7 @@ pub fn plan(profile: &GameProfile, paths: &PlatformPaths) -> Result<RunPlan> {
         launch_arguments: launch.arguments,
         launch_uri: launch.uri,
         session_policy: profile.session_policy.clone(),
+        keep_deployment_on_exit: profile.keep_deployment_on_exit,
     })
 }
 
@@ -661,31 +677,30 @@ pub fn stop(
     ensure_processes_stopped(&paths, false)?;
 
     if let Some((path, journal)) = existing {
-        if SessionCancellation::request(&journal.session)? {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-            loop {
-                match journal_store::load(&path)? {
-                    None => break,
-                    Some(current) if current.session != journal.session => {
-                        return Err(Error::invalid("部署会话已变化，停止等待并保留新记录。"));
-                    }
-                    Some(_) if std::time::Instant::now() >= deadline => {
-                        return Err(Error::unavailable(
-                            "已请求结束会话，但引擎尚未完成恢复。请保留部署记录并查看日志。",
-                        ));
-                    }
-                    Some(_) => std::thread::sleep(std::time::Duration::from_millis(250)),
-                }
-            }
-            summary.message = format!("已结束 {} 个进程；引擎已完成恢复", summary.killed.len());
-        } else {
-            let result = match restore_record(launcher_root, path.clone(), journal, &paths) {
-                Ok(result) => result,
-                Err(_) if journal_store::load(&path)?.is_none() => "引擎已完成恢复".to_owned(),
-                Err(error) => return Err(error),
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let result = loop {
+            let Some(current) = journal_store::load(&path)? else {
+                break "引擎已完成恢复".to_owned();
             };
-            summary.message = format!("已结束 {} 个进程；{result}", summary.killed.len());
-        }
+            if current.session != journal.session {
+                return Err(Error::invalid("部署会话已变化，停止等待并保留新记录。"));
+            }
+            // 引擎可能刚决定保留部署。取消事件随引擎关闭后，在此接手恢复同一条记录。
+            if !SessionCancellation::request(&current.session)? {
+                break match restore_record(launcher_root, path.clone(), current, &paths) {
+                    Ok(result) => result,
+                    Err(_) if journal_store::load(&path)?.is_none() => "引擎已完成恢复".to_owned(),
+                    Err(error) => return Err(error),
+                };
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(Error::unavailable(
+                    "已请求结束会话，但引擎尚未完成恢复。请保留部署记录并查看日志。",
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        };
+        summary.message = format!("已结束 {} 个进程；{result}", summary.killed.len());
         summary.restored = true;
     } else {
         summary.message = format!("已结束 {} 个进程；没有未完成的部署", summary.killed.len());
@@ -929,6 +944,7 @@ pub struct RunSummary {
     pub engine_copy: bool,
     pub launched: bool,
     pub restored: bool,
+    pub retained: bool,
     pub render: PathBuf,
     pub engine: PathBuf,
     pub launch: PathBuf,
@@ -950,6 +966,7 @@ impl RunSummary {
             engine_copy: bool,
             launched: bool,
             restored: bool,
+            retained: bool,
             render: String,
             engine: String,
             launch: String,
@@ -965,6 +982,7 @@ impl RunSummary {
             engine_copy: self.engine_copy,
             launched: self.launched,
             restored: self.restored,
+            retained: self.retained,
             render: self.render.display().to_string(),
             engine: self.engine.display().to_string(),
             launch: self.launch.display().to_string(),
@@ -1176,6 +1194,25 @@ pub fn execute(
             ensure_processes_stopped(&processes, true)?;
             record.processes = Some(processes.clone());
             resources::check_proxy_link(&deployment, &ops)?;
+            if plan.keep_deployment_on_exit {
+                let engine_files = [&plan.engine_runtime_path, &plan.backup_path];
+                for path in std::iter::once(&plan.runtime_path).chain(
+                    engine_files
+                        .into_iter()
+                        .filter(|_| !plan.engine_path.as_os_str().is_empty()),
+                ) {
+                    match std::fs::symlink_metadata(path) {
+                        Ok(_) => {
+                            return Err(Error::invalid(format!(
+                                "部署文件已存在，已保留：{}",
+                                path.display()
+                            )));
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(Error::io(path, error)),
+                    }
+                }
+            }
             if !plan.engine_path.as_os_str().is_empty() {
                 record.original_hash = launcher_core::path::file_hash_or_none(&plan.engine_path)?;
                 record.original_existed = record.original_hash.is_some();
@@ -1276,7 +1313,7 @@ pub fn execute(
             .steps
             .push(format!("resources:{}", installed.created.len()));
 
-        // 3) 诊断 INI（`dlssg_sm86.ini` 链接到 %TEMP% 副本）
+        // 3) 诊断 INI（`dlssg_sm86.ini` 链接到本次生成的副本）
         deployment_stage = "部署诊断 INI";
         let identity = journal_store::identity(&plan.render_directory)?;
         let text = plan.settings.render(&identity)?;
@@ -1361,7 +1398,8 @@ pub fn execute(
 
     // 5) 启动 + 会话等待
     // 二游：官方启动器已经在部署前拉起（见上面的 "launcher:" 步骤），这里只等会话。
-    let mut startup_timed_out = false;
+    use launcher_core::session::SessionOutcome;
+    let mut session_outcome = None;
     if options.skip_launch {
         summary.steps.push("launch:skipped".to_owned());
     } else {
@@ -1472,23 +1510,35 @@ pub fn execute(
                 state.path().display(),
             ))
         })?;
-        startup_timed_out = outcome == launcher_core::session::SessionOutcome::StartupTimedOut;
         note(&mut log, &format!("会话结束：{outcome:?}"));
         summary.steps.push(format!("session:{outcome:?}"));
+        session_outcome = Some(outcome);
     }
 
-    // 6) 恢复 + 残留检查
-    let outcome = restore_deployment(state, &deployment, &processes, true)?;
-    summary.restored = outcome.is_complete();
-    summary
-        .steps
-        .push(format!("restore:{}", outcome.restored.len()));
-    summary.steps.push("verify:clean".to_owned());
-    note(&mut log, "恢复完成，残留检查通过");
+    // 6) 已观察到游戏退出时可保留部署，其他会话结果继续走恢复与残留检查。
+    if plan.keep_deployment_on_exit
+        && matches!(session_outcome, Some(SessionOutcome::GameExited { .. }))
+        && !cancellation.requested()
+    {
+        summary.retained = true;
+        summary.steps.push("restore:retained".to_owned());
+        note(
+            &mut log,
+            &format!("游戏退出后保留部署，恢复记录：{}", state.path().display()),
+        );
+    } else {
+        let outcome = restore_deployment(state, &deployment, &processes, true)?;
+        summary.restored = outcome.is_complete();
+        summary
+            .steps
+            .push(format!("restore:{}", outcome.restored.len()));
+        summary.steps.push("verify:clean".to_owned());
+        note(&mut log, "恢复完成，残留检查通过");
+    }
     if let Some(log) = log.as_ref() {
         summary.steps.push(format!("log:{}", log.path().display()));
     }
-    if startup_timed_out {
+    if session_outcome == Some(SessionOutcome::StartupTimedOut) {
         return Err(Error::unavailable("120 秒内未检测到目标游戏，部署已恢复。"));
     }
     Ok(summary)
@@ -1557,6 +1607,27 @@ mod tests {
         profile.render_executable =
             Some(r"Project\Binaries\Win64\Game-Win64-Shipping.exe".to_owned());
         profile
+    }
+
+    #[test]
+    fn keeping_deployment_plans_files_outside_temp() {
+        let (_sandbox, game, root, paths) = fixture("keep-deployment-paths");
+        let mut profile = profile(&game);
+        let automatic = plan(&profile, &paths).unwrap();
+        assert!(!automatic.keep_deployment_on_exit);
+        assert_eq!(
+            automatic.backup_path.parent(),
+            Some(paths.temp_directory.as_path())
+        );
+
+        profile.keep_deployment_on_exit = true;
+        let retained = plan(&profile, &paths).unwrap();
+        let state = root.join(".state/wuthering");
+        assert!(retained.keep_deployment_on_exit);
+        assert_eq!(retained.runtime_path.parent(), Some(state.as_path()));
+        assert_eq!(retained.engine_runtime_path.parent(), Some(state.as_path()));
+        assert_eq!(retained.backup_path.parent(), retained.engine_path.parent());
+        assert!(!state.exists(), "规划时不能写入状态目录");
     }
 
     #[test]
@@ -1664,6 +1735,44 @@ mod tests {
             assert_eq!(spec.policy, SessionPolicy::WaitAllTargets);
             assert_eq!(spec.tuning.startup_timeout, Duration::from_secs(120));
         }
+    }
+
+    #[test]
+    fn wuthering_uses_the_saved_grace_after_each_exit() {
+        use launcher_core::session::{RunningSet, SessionMachine, SessionOutcome};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let (_sandbox, game, root, paths) = fixture("wuthering-restart-grace");
+        let mut profile = profile(&game);
+        let mut form = crate::settings_form::SettingsForm::from_profile(
+            crate::settings_form::SettingsView::Advanced,
+            &profile,
+            None,
+        );
+        form.wuthering_restart_grace_seconds = Some(25);
+        form.apply_to_profile(&mut profile, &root).unwrap();
+        let spec = session_spec(&plan(&profile, &paths).unwrap()).unwrap();
+        assert!(spec.tuning.startup_timeout.is_zero());
+        let mut session = SessionMachine::new(spec, UNIX_EPOCH);
+        let mut observe = |game_count, seconds| {
+            session.update(
+                RunningSet {
+                    game_count,
+                    launcher_running: false,
+                },
+                UNIX_EPOCH + Duration::from_secs(seconds),
+            )
+        };
+        assert!(observe(1, 1).is_none());
+        assert!(observe(0, 2).is_none());
+        assert!(observe(0, 13).is_none());
+        assert!(observe(1, 26).is_none());
+        assert!(observe(0, 30).is_none());
+        assert!(observe(0, 54).is_none());
+        assert_eq!(
+            observe(0, 55),
+            Some(SessionOutcome::GameExited { restarts: 1 })
+        );
     }
 
     #[test]
