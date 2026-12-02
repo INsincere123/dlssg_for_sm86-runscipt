@@ -1949,7 +1949,7 @@ impl LauncherApp {
         let _ = AddGameState::new;
     }
 
-    /// 设置窗口：帧生成（12 键 + 代理文件）与画质（档位 + 自定义 INI）两个视图。
+    /// 设置窗口：标签与操作按钮固定，当前页内容按可用高度滚动。
     fn draw_settings(&mut self, root: &mut egui::Ui) {
         let Some(mut form) = self.settings.take() else {
             return;
@@ -1963,6 +1963,8 @@ impl LauncherApp {
             .id(egui::Id::unique(("game-settings", &form.game_id)))
             .open(&mut open)
             .default_width(560.0)
+            .default_height(420.0)
+            .max_height(root.ctx().content_rect().height())
             .resizable(true)
             .show(root.ctx(), |ui| {
                 ui.horizontal(|ui| {
@@ -1977,11 +1979,32 @@ impl LauncherApp {
                 });
                 ui.separator();
                 let lock = form.proxy_lock.clone();
-                ui.add_enabled_ui(lock.is_none(), |ui| match form.view {
-                    SettingsView::FrameGen => self.draw_frame_gen(ui, &mut form),
-                    SettingsView::Quality => self.draw_quality(ui, &mut form),
-                    SettingsView::Engine => self.draw_draft_engine(ui, &mut form),
-                    SettingsView::Paths => self.draw_paths(ui, &mut form),
+                if let Some(error) = form.error.as_deref().or(lock.as_deref()) {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(error)
+                                .color(egui::Color32::from_rgb(0xD0, 0x4A, 0x4A)),
+                        )
+                        .wrap(),
+                    );
+                }
+                let footer_height =
+                    ui.spacing().interact_size.y + 2.0 * ui.spacing().item_spacing.y + 8.0;
+                let body_height = (ui.available_height() - footer_height).max(1.0);
+                ui.scope(|ui| {
+                    ui.spacing_mut().scroll.floating = false;
+                    egui::ScrollArea::vertical()
+                        .id_salt(("settings-content", &form.game_id, form.view.title()))
+                        .max_height(body_height)
+                        .auto_shrink([true, false])
+                        .show(ui, |ui| {
+                            ui.add_enabled_ui(lock.is_none(), |ui| match form.view {
+                                SettingsView::FrameGen => self.draw_frame_gen(ui, &mut form),
+                                SettingsView::Quality => self.draw_quality(ui, &mut form),
+                                SettingsView::Engine => self.draw_draft_engine(ui, &mut form),
+                                SettingsView::Paths => self.draw_paths(ui, &mut form),
+                            });
+                        });
                 });
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -1993,9 +2016,6 @@ impl LauncherApp {
                         let _ = form.validate(&self.root);
                     }
                 });
-                if let Some(error) = form.error.as_deref().or(lock.as_deref()) {
-                    ui.colored_label(egui::Color32::from_rgb(0xD0, 0x4A, 0x4A), error);
-                }
             });
         if open && !cancel && (!save || !self.save_settings(&mut form)) {
             self.settings = Some(form);
@@ -2891,6 +2911,129 @@ mod tests {
             paths.contains("渲染 EXE") && paths.contains("启动入口"),
             "{paths}"
         );
+    }
+
+    #[test]
+    fn expanded_frame_generation_scrolls_at_minimum_window_size() {
+        use egui::epaint::Shape;
+        use egui::{Event, FullOutput, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
+
+        fn visible_text(frame: &FullOutput, prefix: &str) -> Option<Rect> {
+            frame.shapes.iter().find_map(|clipped| {
+                let Shape::Text(text) = &clipped.shape else {
+                    return None;
+                };
+                let rect = text.visual_bounding_rect();
+                (text.galley.text().starts_with(prefix) && clipped.clip_rect.contains_rect(rect))
+                    .then_some(rect)
+            })
+        }
+
+        fn scroll_bar(frame: &FullOutput) -> Vec<Rect> {
+            frame
+                .shapes
+                .iter()
+                .filter_map(|clipped| {
+                    let Shape::Rect(shape) = &clipped.shape else {
+                        return None;
+                    };
+                    let rect = shape.rect;
+                    (rect.width() <= 16.0 && rect.height() > 40.0).then_some(rect)
+                })
+                .collect()
+        }
+
+        let (_root, mut app) = fixture("configuration-scroll");
+        app.open_settings("a", SettingsView::FrameGen);
+        let context = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |app: &mut LauncherApp, events| {
+            time += 0.2;
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(720.0, 460.0))),
+                    events,
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| app.draw_settings(ui),
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let pointer = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        let wheel = |delta| Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, delta),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        };
+
+        frame(&mut app, vec![]);
+        let initial = frame(&mut app, vec![]);
+        let advanced = visible_text(&initial, "高级（")
+            .expect("高级区块标题")
+            .center();
+        frame(&mut app, vec![Event::PointerMoved(advanced)]);
+        frame(&mut app, vec![pointer(advanced, true)]);
+        frame(&mut app, vec![pointer(advanced, false)]);
+        frame(&mut app, vec![]);
+        app.settings.as_mut().unwrap().proxy_lock = Some("已有部署".to_owned());
+        frame(&mut app, vec![]);
+        let top = frame(&mut app, vec![]);
+        assert!(visible_text(&top, "Optimized").is_some());
+        assert!(visible_text(&top, "6  d3d12.dll").is_none());
+        let footer = ["保存", "取消", "校验"].map(|text| visible_text(&top, text).unwrap());
+        let hover = visible_text(&top, "Optimized").unwrap().center();
+        frame(&mut app, vec![Event::PointerMoved(hover)]);
+        frame(&mut app, vec![wheel(-1600.0)]);
+        let bottom = frame(&mut app, vec![]);
+        assert!(visible_text(&bottom, "6  d3d12.dll").is_some());
+        for (label, before) in ["保存", "取消", "校验"].into_iter().zip(footer) {
+            assert_eq!(visible_text(&bottom, label), Some(before));
+        }
+
+        app.settings.as_mut().unwrap().view = SettingsView::Engine;
+        let short = frame(&mut app, vec![]);
+        assert!(visible_text(&short, "识别引擎").is_some());
+        assert!(scroll_bar(&short).is_empty());
+        assert_eq!(visible_text(&short, "保存"), Some(footer[0]));
+        app.settings.as_mut().unwrap().view = SettingsView::FrameGen;
+        let restored = frame(&mut app, vec![]);
+        assert!(visible_text(&restored, "6  d3d12.dll").is_some());
+
+        frame(&mut app, vec![wheel(1600.0)]);
+        let top = frame(&mut app, vec![]);
+        assert!(visible_text(&top, "6  d3d12.dll").is_none());
+        let mut bar = scroll_bar(&top);
+        bar.sort_by(|a, b| b.height().total_cmp(&a.height()));
+        let track = *bar.first().expect("可见的滚动条轨道");
+        let thumb = bar
+            .into_iter()
+            .skip(1)
+            .find(|rect| track.contains_rect(*rect))
+            .expect("滚动条滑块");
+        let start = thumb.center();
+        let end = pos2(start.x, track.bottom() - 2.0);
+        frame(&mut app, vec![Event::PointerMoved(start)]);
+        frame(&mut app, vec![pointer(start, true)]);
+        frame(&mut app, vec![Event::PointerMoved(end)]);
+        frame(&mut app, vec![pointer(end, false)]);
+        assert!(visible_text(&frame(&mut app, vec![]), "6  d3d12.dll").is_some());
+
+        app.open_settings("b", SettingsView::FrameGen);
+        frame(&mut app, vec![]);
+        let other = frame(&mut app, vec![]);
+        assert!(visible_text(&other, "Enabled · 启用组件").is_some());
+        app.open_settings("a", SettingsView::FrameGen);
+        frame(&mut app, vec![]);
+        assert!(visible_text(&frame(&mut app, vec![]), "6  d3d12.dll").is_some());
     }
 
     #[test]
