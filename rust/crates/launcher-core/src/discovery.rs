@@ -11,7 +11,7 @@
 //!   Unity 程序与 `_Data` 对应 60、平台声明入口 30、超分组件 10、DX12 命名线索 5
 //! - 结果按分数降序、相对路径升序；"可信"要求 ≥60 且严格高于第二名
 //!
-//! 遍历可随时取消：`cancel` 每进入一个目录、每个条目都会被调用一次。
+//! 枚举和处理条目时检查取消，避免等待大目录处理结束。
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -130,7 +130,8 @@ pub fn renderer_candidates(
     limits: DiscoveryLimits,
     cancel: &dyn Fn() -> bool,
 ) -> Result<DiscoveryOutcome> {
-    if !game_directory.is_dir() {
+    let game_directory = game_directory.components().as_path();
+    if !std::fs::symlink_metadata(game_directory).is_ok_and(|metadata| metadata.is_dir()) {
         return Err(Error::invalid(format!(
             "游戏目录必须是普通文件夹：{}",
             game_directory.display()
@@ -138,15 +139,13 @@ pub fn renderer_candidates(
     }
     let root = game_directory
         .to_str()
-        .ok_or_else(|| Error::invalid("游戏目录不是合法 UTF-8 路径。"))?
-        .trim_end_matches('\\')
-        .to_owned();
+        .ok_or_else(|| Error::invalid("游戏目录不是合法 UTF-8 路径。"))?;
 
     let mut outcome = DiscoveryOutcome::default();
     let mut pending: VecDeque<(PathBuf, usize)> = VecDeque::new();
-    pending.push_back((PathBuf::from(&root), 0));
+    pending.push_back((game_directory.to_path_buf(), 0));
 
-    while let Some((directory, depth)) = pending.pop_front() {
+    'scan: while let Some((directory, depth)) = pending.pop_front() {
         if cancel() {
             outcome.cancelled = true;
             break;
@@ -168,19 +167,22 @@ pub fn renderer_candidates(
         };
         let mut items: Vec<(PathBuf, bool)> = Vec::new();
         for entry in entries {
+            if cancel() {
+                outcome.cancelled = true;
+                break 'scan;
+            }
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(_) => continue,
             };
-            let path = entry.path();
-            let metadata = match std::fs::symlink_metadata(&path) {
-                Ok(metadata) => metadata,
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
                 Err(_) => continue,
             };
-            if metadata.file_type().is_symlink() {
+            if kind.is_symlink() {
                 continue;
             }
-            items.push((path, metadata.is_dir()));
+            items.push((entry.path(), kind.is_dir()));
         }
         let lower_names: Vec<String> = items
             .iter()
@@ -263,7 +265,7 @@ pub fn renderer_candidates(
                 reasons.push("x64 程序；请手动核实游戏本体".to_owned());
             }
             let relative = path
-                .strip_prefix(&root)
+                .strip_prefix(root)
                 .map(|value| value.to_string_lossy().into_owned())
                 .unwrap_or_else(|_| path.to_string_lossy().into_owned());
             outcome.candidates.push(RendererCandidate {

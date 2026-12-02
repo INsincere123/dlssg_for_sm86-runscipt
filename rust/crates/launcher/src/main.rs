@@ -104,59 +104,24 @@ impl Preview {
         }
     }
 
-    /// 扫描结果窗口的示例数据（只用于核对排版）。
-    pub fn scan_sample(self) -> Option<scan::ScanResult> {
+    /// 安装发现窗口的示例数据。
+    pub fn scan_sample(self) -> Option<scan::Catalog> {
+        use launcher_core::platform::FoundGame;
+        use scan::{Catalog, CatalogEntry, InstalledGame};
+
         if self != Self::Scan {
             return None;
         }
-        let mut nte = launcher_core::preferences::GameProfile::new(
-            "nte",
-            "异环",
-            std::path::PathBuf::from(r"C:\Games\Neverness To Everness"),
-        );
-        nte.render_executable =
-            Some(r"Client\WindowsNoEditor\HT\Binaries\Win64\HTGame.exe".to_owned());
-        nte.proxy_index = 2;
-        let mut wukong = launcher_core::preferences::GameProfile::new(
-            "steam-2358720",
-            "黑神话：悟空",
-            std::path::PathBuf::from(r"D:\SteamLibrary\steamapps\common\BlackMythWukong"),
-        );
-        wukong.launch_mode = "Steam".to_owned();
-        wukong.render_executable = Some(r"b1\Binaries\Win64\b1-Win64-Shipping.exe".to_owned());
-        Some(scan::ScanResult {
-            ready: vec![
-                scan::ReadyGame {
-                    profile: nte,
-                    source: "注册表卸载项「异环」".to_owned(),
-                },
-                scan::ReadyGame {
-                    profile: wukong,
-                    source: "Steam 库 D:\\SteamLibrary".to_owned(),
-                },
-            ],
-            ambiguous: vec![
-                scan::AmbiguousGame {
-                    name: "NBA 2K27".to_owned(),
-                    directory: std::path::PathBuf::from(
-                        r"D:\SteamLibrary\steamapps\common\NBA 2K27",
-                    ),
-                    source: "Steam 库 D:\\SteamLibrary".to_owned(),
-                    reason: "有 2 个候选，需要手动确认渲染程序".to_owned(),
-                },
-                scan::AmbiguousGame {
-                    name: "Risk of Rain 2".to_owned(),
-                    directory: std::path::PathBuf::from(
-                        r"D:\SteamLibrary\steamapps\common\Risk of Rain 2",
-                    ),
-                    source: "Steam 库 D:\\SteamLibrary".to_owned(),
-                    reason: "没看到虚幻打包结构或自带 DLSS-G 组件".to_owned(),
-                },
-            ],
-            notes: vec![
-                "没在注册表里认出「鸣潮」的安装目录，需要的话手动「添加游戏」".to_owned(),
-                "没有 GOG 记录".to_owned(),
-            ],
+        Some(Catalog {
+            entries: vec![CatalogEntry::new(InstalledGame::Platform(FoundGame {
+                name: "黑神话：悟空".to_owned(),
+                directory: PathBuf::from(r"D:\SteamLibrary\steamapps\common\BlackMythWukong"),
+                source: r"Steam 库 D:\SteamLibrary".to_owned(),
+                app_id: Some("2358720".to_owned()),
+                epic_app_name: None,
+                launch_mode: "Steam".to_owned(),
+            }))],
+            notes: vec!["没有 GOG 记录".to_owned()],
         })
     }
 }

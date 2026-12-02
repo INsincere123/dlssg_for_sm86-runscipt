@@ -7,9 +7,15 @@ use eframe::egui;
 use launcher_core::preferences::{GameProfile, Preferences};
 use launcher_core::quality::EngineHost;
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Instant;
 
+use crate::add_game::AddGameState;
 use crate::handoff::{self, Command, Event, Outcome, Pending, Request};
+use crate::scan::{self, Catalog, CatalogEntry, InstalledGame, RendererReview};
 use crate::settings_form::{SettingsForm, SettingsView};
 use crate::tray::{ExitAction, GuiCommand, GuiExit, GuiMessage};
 use crate::view_model::{GameStatus, LauncherView};
@@ -39,6 +45,16 @@ enum NameAction {
     Start(crate::rename::RenameState),
     Commit(String),
     Cancel(String),
+}
+
+enum ScanOutput {
+    Catalog(Catalog),
+    Renderer(RendererReview),
+}
+
+struct ScanJob {
+    cancelled: Arc<AtomicBool>,
+    handle: std::thread::JoinHandle<ScanOutput>,
 }
 
 /// 改名输入框的宽度：足够放下常见游戏名，又不把同一行的按钮挤出去。
@@ -129,13 +145,11 @@ pub struct LauncherApp {
     /// 等着识别的游戏（一次只跑一个，剩下的排队）。
     detect_queue: std::collections::VecDeque<DetectionTarget>,
     draft_detection: Option<DetectionJob>,
-    /// 后台平台扫描（注册表 + 平台清单，可能要几秒）。
-    scan_job: Option<std::thread::JoinHandle<crate::scan::ScanResult>>,
-    /// 扫描结果窗口（有值时显示）。
-    scan_report: Option<crate::scan::ScanResult>,
+    scan_job: Option<ScanJob>,
+    scan_report: Option<Catalog>,
 
     /// 添加游戏对话框（M4-05）。
-    add_game: Option<crate::add_game::AddGameState>,
+    add_game: Option<AddGameState>,
     /// 正在改名的行（双击标题进入；回车保存、Esc 放弃）。
     rename: Option<crate::rename::RenameState>,
     /// 切换显卡名称窗口（有值就显示）。
@@ -405,21 +419,21 @@ impl LauncherApp {
 
         egui::Panel::bottom("actions").show(ui, |ui| {
             ui.horizontal(|ui| {
-                // 扫描放第一个（用户要求）：平台记录里能认出来的直接加，少让用户点。
                 let scanning = self.scan_job.is_some();
+                let can_open = !scanning && self.add_game.is_none();
                 let scan_label = if scanning { "扫描中…" } else { "扫描游戏" };
                 if ui
-                    .add_enabled(!scanning, egui::Button::new(scan_label))
+                    .add_enabled(can_open, egui::Button::new(scan_label))
                     .on_hover_text(
-                        "扫 Steam / GOG / Epic 的平台记录与注册表，自动定位鸣潮、异环；\n只查平台，不翻全盘",
+                        "发现 Steam / GOG / Epic、鸣潮和异环的安装位置。选中游戏后查找渲染程序。",
                     )
                     .clicked()
                 {
-                    self.start_scan();
+                    self.start_scan(ui.ctx());
                 }
                 ui.separator();
-                if ui.button("添加游戏").clicked() {
-                    self.add_game = Some(crate::add_game::AddGameState::new());
+                if ui.add_enabled(can_open, egui::Button::new("添加游戏")).clicked() {
+                    self.open_add_game();
                 }
                 if ui
                     .button("切换显卡")
@@ -684,7 +698,12 @@ impl LauncherApp {
     /// 先保存偏好，成功后再把条目加到界面。
     fn persist_profile(&mut self, profile: GameProfile) -> Result<(), String> {
         self.update_preferences(|preferences| {
-            if preferences.find(&profile.id).is_some() {
+            if preferences.find(&profile.id).is_some()
+                || preferences
+                    .games
+                    .iter()
+                    .any(|existing| scan::same_directory(&existing.directory, &profile.directory))
+            {
                 return Err(format!("「{}」已有游戏档案。", profile.name));
             }
             preferences.upsert(profile.clone());
@@ -1250,150 +1269,217 @@ impl LauncherApp {
         }
     }
 
-    /// 起一次后台平台扫描（注册表 + 平台清单 + 每个游戏的渲染 EXE 确认）。
-    fn start_scan(&mut self) {
-        if self.scan_job.is_some() {
-            self.view.notice = "扫描已经在进行".to_owned();
-            return;
+    fn start_scan_job(
+        &mut self,
+        ctx: &egui::Context,
+        work: impl FnOnce(&dyn Fn() -> bool) -> ScanOutput + Send + 'static,
+    ) {
+        debug_assert!(self.scan_job.is_none());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let ctx = ctx.clone();
+        let handle = std::thread::spawn(move || {
+            let result = work(&|| worker_cancelled.load(Ordering::Relaxed));
+            ctx.request_repaint();
+            result
+        });
+        self.scan_job = Some(ScanJob { cancelled, handle });
+    }
+
+    fn cancel_scan(&mut self) {
+        if let Some(job) = self.scan_job.take() {
+            job.cancelled.store(true, Ordering::Relaxed);
         }
-        let root = self.root.clone();
+    }
+
+    fn start_scan(&mut self, ctx: &egui::Context) {
         let existing = self.existing_games();
-        self.view.notice = "正在扫描平台记录…".to_owned();
-        self.scan_job = Some(std::thread::spawn(move || {
-            crate::scan::scan(&root, &existing)
-        }));
+        self.scan_report = Some(Catalog::default());
+        self.view.notice = "正在发现已安装游戏…".to_owned();
+        self.start_scan_job(ctx, move |cancel| {
+            ScanOutput::Catalog(scan::discover(&existing, cancel))
+        });
     }
 
     /// 已经在列表里的游戏（ID + 目录），扫描时跳过。
-    fn existing_games(&self) -> Vec<(String, std::path::PathBuf)> {
-        let mut existing: Vec<(String, std::path::PathBuf)> = self
+    fn existing_games(&self) -> Vec<(String, PathBuf)> {
+        let mut existing: Vec<(String, PathBuf)> = self
             .view
             .games
             .iter()
             .map(|entry| (entry.id.clone(), entry.directory.clone()))
             .collect();
-        if let Some(path) = self.preferences_path.as_deref() {
-            if let Ok(preferences) = launcher_core::preferences::load(path) {
-                for profile in &preferences.games {
-                    if !existing.iter().any(|(id, _)| id == &profile.id) {
-                        existing.push((profile.id.clone(), profile.directory.clone()));
-                    }
+        if let Ok(preferences) = self.preferences() {
+            for profile in preferences.games {
+                if !existing.iter().any(|(id, _)| id == &profile.id) {
+                    existing.push((profile.id, profile.directory));
                 }
             }
         }
         existing
     }
 
-    /// 扫描结束后：能确定的直接加，剩下的放进结果窗口等用户确认。
+    fn start_renderer_scan(&mut self, ctx: &egui::Context, state: &mut AddGameState) {
+        let directory = PathBuf::from(state.directory.trim());
+        let platform_game = matches!(state.installed.as_ref(), Some(InstalledGame::Platform(_)));
+        state.clear_review();
+        state.message = "正在查找渲染程序…".to_owned();
+        self.start_scan_job(ctx, move |cancel| {
+            ScanOutput::Renderer(scan::scan_renderer(&directory, platform_game, cancel))
+        });
+    }
+
+    fn open_catalog_entry(&mut self, ctx: &egui::Context, entry: CatalogEntry) {
+        let mut state = AddGameState::from_installed(entry.game);
+        match state.installed.as_ref() {
+            Some(InstalledGame::Builtin { located, .. }) => {
+                state.message = format!("渲染程序：{}", located.game.render_executable);
+                if let Some(launcher) = &located.launcher {
+                    state
+                        .message
+                        .push_str(&format!("\n启动程序：{}", launcher.display()));
+                }
+            }
+            _ => match entry.review {
+                Some(review) => state.apply_review(review),
+                None => self.start_renderer_scan(ctx, &mut state),
+            },
+        }
+        self.add_game = Some(state);
+    }
+
     fn poll_scan(&mut self) {
-        if self
+        if !self
             .scan_job
             .as_ref()
-            .map(|handle| !handle.is_finished())
-            .unwrap_or(false)
+            .is_some_and(|job| job.handle.is_finished())
         {
             return;
         }
-        let Some(handle) = self.scan_job.take() else {
+        let Some(job) = self.scan_job.take() else {
             return;
         };
-        let result = match handle.join() {
-            Ok(result) => result,
+        match job.handle.join() {
+            Ok(ScanOutput::Catalog(catalog)) => self.apply_catalog(catalog),
+            Ok(ScanOutput::Renderer(review)) => {
+                if let Some(state) = &mut self.add_game {
+                    if let Some(entry) = self.scan_report.as_mut().and_then(|catalog| {
+                        catalog
+                            .entries
+                            .iter_mut()
+                            .find(|entry| Some(&entry.game) == state.installed.as_ref())
+                    }) {
+                        entry.review = Some(review.clone());
+                        entry.note = None;
+                    }
+                    state.apply_review(review);
+                }
+            }
             Err(_) => {
-                self.view.notice = "扫描线程异常结束".to_owned();
-                return;
+                let message = "扫描线程异常结束。".to_owned();
+                if let Some(state) = &mut self.add_game {
+                    state.message = message.clone();
+                }
+                self.view.notice = message;
             }
-        };
-        let mut result = result;
-        let candidates = std::mem::take(&mut result.ready);
-        for ready in candidates {
-            match self.persist_profile(ready.profile.clone()) {
-                Ok(()) => result.ready.push(ready),
-                Err(error) => result
-                    .notes
-                    .push(format!("「{}」添加失败：{error}", ready.profile.name)),
-            }
-        }
-        self.view.notice = result.summary();
-        if !result.ready.is_empty() || !result.ambiguous.is_empty() || !result.notes.is_empty() {
-            self.scan_report = Some(result);
         }
     }
 
-    /// 扫描结果窗口：可添加的直接写进列表，需要确认的给一个「选择渲染程序」入口。
+    fn apply_catalog(&mut self, mut catalog: Catalog) {
+        let mut added = 0;
+        catalog.entries.retain_mut(|entry| {
+            let InstalledGame::Builtin {
+                located,
+                needs_choice: false,
+            } = &entry.game
+            else {
+                return true;
+            };
+            match scan::profile_from_builtin(&self.root, located)
+                .and_then(|profile| self.persist_profile(profile))
+            {
+                Ok(()) => {
+                    added += 1;
+                    false
+                }
+                Err(error) => {
+                    entry.note = Some(format!("自动添加失败：{error}"));
+                    true
+                }
+            }
+        });
+        let remaining = catalog.entries.len();
+        self.view.notice = if added > 0 {
+            format!("已自动添加 {added} 个内置游戏，另发现 {remaining} 个待选安装")
+        } else {
+            format!("发现 {remaining} 个可添加的游戏安装")
+        };
+        self.scan_report = (remaining > 0 || added == 0).then_some(catalog);
+    }
+
     fn draw_scan_report(&mut self, root: &mut egui::Ui) {
-        let Some(report) = self.scan_report.clone() else {
+        if self.add_game.is_some() {
+            return;
+        }
+        let Some(catalog) = &self.scan_report else {
             return;
         };
+        let scanning = self.scan_job.is_some();
         let mut open = true;
-        let mut pick: Option<std::path::PathBuf> = None;
-        egui::Window::new("扫描结果")
+        let mut cancel = false;
+        let mut pick = None;
+        egui::Window::new("已发现的游戏")
             .open(&mut open)
             .default_width(620.0)
             .resizable(true)
             .show(root.ctx(), |ui| {
-                if report.ready.is_empty() && report.ambiguous.is_empty() {
+                if scanning {
+                    ui.label("正在发现已安装游戏…");
+                    cancel = ui.button("取消扫描").clicked();
+                } else if catalog.entries.is_empty() {
                     ui.label("没有可添加的新游戏。");
                 }
-                if !report.ready.is_empty() {
-                    ui.label(format!("已自动添加 {} 个：", report.ready.len()));
-                    for ready in &report.ready {
-                        // 分两行：长路径在 horizontal 里不会换行，会被窗口裁掉。
-                        ui.label(format!("· {}", ready.profile.name));
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "  {}（{}）",
-                                ready.profile.directory.display(),
-                                ready.source
-                            ))
-                            .small()
-                            .weak(),
-                        );
-                    }
-                }
-                if !report.ambiguous.is_empty() {
-                    ui.separator();
-                    ui.label(format!(
-                        "需要确认 {} 个（没找到唯一可信的渲染程序）：",
-                        report.ambiguous.len()
-                    ));
-                    for item in &report.ambiguous {
-                        ui.group(|ui| {
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .button("选择渲染程序")
-                                    .on_hover_text("打开「添加游戏」，目录已填好")
-                                    .clicked()
-                                {
-                                    pick = Some(item.directory.clone());
+                egui::ScrollArea::vertical()
+                    .max_height(380.0)
+                    .show(ui, |ui| {
+                        for (index, entry) in catalog.entries.iter().enumerate() {
+                            ui.group(|ui| {
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add_enabled(!scanning, egui::Button::new("选择"))
+                                        .clicked()
+                                    {
+                                        pick = Some(index);
+                                    }
+                                    ui.label(egui::RichText::new(entry.game.name()).strong());
+                                });
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}（{}）",
+                                        entry.game.directory().display(),
+                                        entry.game.source()
+                                    ))
+                                    .small()
+                                    .weak(),
+                                );
+                                if let Some(note) = &entry.note {
+                                    ui.label(egui::RichText::new(note).small().weak());
                                 }
-                                ui.label(egui::RichText::new(&item.name).strong());
                             });
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{}（{}；{}）",
-                                    item.directory.display(),
-                                    item.source,
-                                    item.reason
-                                ))
-                                .small()
-                                .weak(),
-                            );
-                        });
-                    }
-                }
-                if !report.notes.is_empty() {
-                    ui.separator();
-                    for note in &report.notes {
-                        ui.label(egui::RichText::new(note).small().weak());
-                    }
-                }
+                        }
+                        for note in &catalog.notes {
+                            ui.label(egui::RichText::new(note).small().weak());
+                        }
+                    });
             });
-        if let Some(directory) = pick {
-            self.add_game = Some(crate::add_game::AddGameState::prefilled(&directory));
+        if !open || cancel {
+            if scanning {
+                self.cancel_scan();
+                self.view.notice = "已取消扫描。".to_owned();
+            }
             self.scan_report = None;
-        } else if !open {
-            self.scan_report = None;
+        } else if let Some(index) = pick {
+            self.open_catalog_entry(root.ctx(), catalog.entries[index].clone());
         }
     }
 
@@ -1827,60 +1913,83 @@ impl LauncherApp {
         }
         auto_park
     }
+    fn confirm_add_game(&mut self, state: &AddGameState) -> Result<(), String> {
+        let profile = state.confirm(&self.root)?;
+        let name = profile.name.clone();
+        self.persist_profile(profile)?;
+        self.scan_report = None;
+        self.view.notice = format!("已添加「{name}」");
+        Ok(())
+    }
+
     /// 添加游戏对话框（M4-05）。
     fn draw_add_game(&mut self, root: &mut egui::Ui) {
-        use crate::add_game::{AddGameState, HostChoice};
+        use crate::add_game::HostChoice;
 
         let Some(mut state) = self.add_game.take() else {
             return;
         };
         let mut open = true;
         let mut close_requested = false;
-        let mut confirmed = None;
+        let mut confirm = false;
+        let mut start_scan = false;
+        let mut cancel_scan = false;
+        let searching = self.scan_job.is_some();
+        let builtin = matches!(
+            state.installed.as_ref(),
+            Some(InstalledGame::Builtin { .. })
+        );
         egui::Window::new("添加游戏")
             .open(&mut open)
             .default_width(560.0)
             .resizable(true)
             .show(root.ctx(), |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("游戏目录");
-                    // 显式 id + 固定宽度：避免与其它输入框抢焦点，也方便键盘输入。
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.directory)
-                            .id_salt("add-game-directory")
-                            .desired_width(360.0)
-                            .hint_text(r"D:\Games\BlackMythWukong"),
-                    );
-                    if ui.button("浏览…").clicked() {
-                        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                            state.directory = folder.to_string_lossy().into_owned();
-                            state.message = "已选择目录，点击「扫描」查找渲染程序".to_owned();
+                if let Some(installed) = &state.installed {
+                    ui.label(egui::RichText::new(installed.name()).strong());
+                    ui.label(installed.directory().display().to_string());
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label("游戏目录");
+                        // 显式 id + 固定宽度：避免与其它输入框抢焦点，也方便键盘输入。
+                        if ui
+                            .add_enabled(
+                                !searching,
+                                egui::TextEdit::singleline(&mut state.directory)
+                                    .id_salt("add-game-directory")
+                                    .desired_width(360.0)
+                                    .hint_text(r"D:\Games\BlackMythWukong"),
+                            )
+                            .changed()
+                        {
+                            state.clear_review();
                         }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if ui.button("扫描").clicked() {
-                        let directory = std::path::PathBuf::from(state.directory.trim());
-                        match launcher_core::discovery::renderer_candidates(
-                            &directory,
-                            None,
-                            launcher_core::discovery::DiscoveryLimits::default(),
-                            &|| false,
-                        ) {
-                            Ok(outcome) => state.apply_scan(outcome),
-                            Err(error) => state.message = format!("扫描失败：{error}"),
+                        if ui
+                            .add_enabled(!searching, egui::Button::new("浏览…"))
+                            .clicked()
+                        {
+                            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                                state.directory = folder.to_string_lossy().into_owned();
+                                start_scan = true;
+                            }
                         }
-                    }
-                    ui.label(if state.directory_ok() {
-                        "目录可用"
-                    } else {
-                        "目录不可用"
                     });
-                });
+                }
+                if searching {
+                    cancel_scan = ui.button("取消扫描").clicked();
+                } else if !builtin
+                    && ui
+                        .add_enabled(
+                            !state.directory.trim().is_empty(),
+                            egui::Button::new("扫描目录"),
+                        )
+                        .clicked()
+                {
+                    start_scan = true;
+                }
                 if !state.message.is_empty() {
                     ui.label(&state.message);
                 }
-                if !state.candidates.is_empty() {
+                if !start_scan && !state.candidates.is_empty() {
                     ui.separator();
                     let rows: Vec<(usize, String, bool)> = state
                         .candidates
@@ -1914,39 +2023,49 @@ impl LauncherApp {
                     }
                 }
                 ui.separator();
+                if !builtin {
+                    ui.horizontal(|ui| {
+                        ui.label("引擎宿主");
+                        for host in HostChoice::all() {
+                            ui.selectable_value(&mut state.host, host, host.as_text());
+                        }
+                    });
+                }
                 ui.horizontal(|ui| {
-                    ui.label("引擎宿主");
-                    for host in HostChoice::all() {
-                        ui.selectable_value(&mut state.host, host, host.as_text());
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(state.confirm().is_some(), egui::Button::new("确定"))
-                        .clicked()
-                    {
-                        confirmed = state.confirm();
-                    }
+                    confirm = ui
+                        .add_enabled(
+                            !searching && !start_scan && state.can_confirm(),
+                            egui::Button::new("确定"),
+                        )
+                        .clicked();
                     if ui.button("取消").clicked() {
                         close_requested = true;
                     }
                 });
             });
 
-        if let Some(profile) = confirmed {
-            let name = profile.name.clone();
-            match self.persist_profile(profile) {
-                Ok(()) => self.view.notice = format!("已添加「{name}」"),
+        if !open || close_requested {
+            self.cancel_scan();
+            return;
+        }
+        if cancel_scan {
+            self.cancel_scan();
+            if state.installed.is_some() {
+                return;
+            }
+            state.message = "已取消扫描目录。".to_owned();
+        } else if start_scan {
+            self.start_renderer_scan(root.ctx(), &mut state);
+        } else if confirm {
+            match self.confirm_add_game(&state) {
+                Ok(()) => return,
                 Err(error) => {
                     state.message = error.clone();
                     self.view.notice = error;
-                    self.add_game = Some(state);
                 }
             }
-        } else if open && !close_requested {
-            self.add_game = Some(state);
         }
-        let _ = AddGameState::new;
+        self.add_game = Some(state);
     }
 
     /// 设置窗口：标签与操作按钮固定，当前页内容按可用高度滚动。
@@ -2831,6 +2950,118 @@ mod tests {
     }
 
     #[test]
+    fn catalogue_selection_scans_once_and_confirm_returns_to_the_main_list() {
+        let (root, mut app) = fixture("catalogue-selection");
+        let make_entry = |name: &str| {
+            let directory = root.0.join(name);
+            std::fs::create_dir_all(&directory).unwrap();
+            let mut header = [0u8; 90];
+            header[..2].copy_from_slice(b"MZ");
+            header[60] = 64;
+            header[64..68].copy_from_slice(b"PE\0\0");
+            header[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+            header[86] = 2;
+            std::fs::write(directory.join(format!("{name}.exe")), header).unwrap();
+            CatalogEntry::new(InstalledGame::Platform(
+                launcher_core::platform::FoundGame {
+                    name: name.to_owned(),
+                    directory,
+                    source: "GOG".to_owned(),
+                    app_id: None,
+                    epic_app_name: None,
+                    launch_mode: "Direct".to_owned(),
+                },
+            ))
+        };
+        let first = make_entry("First");
+        let second = make_entry("Second");
+        app.scan_report = Some(Catalog {
+            entries: vec![first.clone(), second.clone()],
+            notes: Vec::new(),
+        });
+        let ctx = egui::Context::default();
+        app.open_catalog_entry(&ctx, first);
+        assert!(app.scan_job.is_some());
+        app.cancel_scan();
+        app.open_catalog_entry(&ctx, second);
+        assert!(app.scan_job.is_some());
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while app.scan_job.is_some() {
+            assert!(Instant::now() < deadline);
+            app.poll_scan();
+            std::thread::yield_now();
+        }
+        let entries = &app.scan_report.as_ref().unwrap().entries;
+        assert!(entries[0].review.is_none());
+        let cached = entries[1].clone();
+        assert!(cached.review.is_some());
+        app.open_catalog_entry(&ctx, cached);
+        assert!(app.scan_job.is_none());
+        let draft = app.add_game.as_ref().unwrap();
+        assert_eq!(draft.candidates.len(), 1);
+        assert_eq!(draft.candidates[0].relative, "Second.exe");
+        assert_eq!(app.preferences().unwrap().games.len(), 2);
+        let mut draft = app.add_game.take().unwrap();
+        draft.select(0);
+        app.confirm_add_game(&draft).unwrap();
+        assert!(app.scan_report.is_none());
+        assert_eq!(app.view.selected_game().unwrap().name, "Second");
+        assert_eq!(app.preferences().unwrap().games.len(), 3);
+    }
+
+    #[test]
+    fn catalogue_adds_verified_builtins_and_keeps_ambiguous_installations_for_selection() {
+        use launcher_core::builtin::{Located, NTE, WUTHERING};
+
+        let (root, mut app) = fixture("catalogue-builtins");
+        let builtin_entry =
+            |game: &'static launcher_core::builtin::BuiltinGame, name, needs_choice| {
+                let directory = root.0.join(name);
+                let render = directory.join(game.render_executable);
+                std::fs::create_dir_all(render.parent().unwrap()).unwrap();
+                std::fs::write(render, b"MZ").unwrap();
+                CatalogEntry::new(InstalledGame::Builtin {
+                    located: Located {
+                        game,
+                        directory,
+                        launcher: None,
+                        source: "测试安装记录".to_owned(),
+                    },
+                    needs_choice,
+                })
+            };
+
+        let first = builtin_entry(&NTE, "NTE-one", true);
+        let second = builtin_entry(&NTE, "NTE-two", true);
+        app.apply_catalog(Catalog {
+            entries: vec![first.clone(), second.clone()],
+            notes: Vec::new(),
+        });
+        assert_eq!(app.scan_report.as_ref().unwrap().entries, [first, second]);
+        assert!(app.load_profile("nte").is_err());
+
+        app.apply_catalog(Catalog {
+            entries: vec![
+                builtin_entry(&NTE, "NTE-one", false),
+                builtin_entry(&WUTHERING, "Wuthering", false),
+            ],
+            notes: Vec::new(),
+        });
+        assert!(app.scan_report.is_none());
+        assert_eq!(app.load_profile("nte").unwrap().proxy_index, 2);
+        let wuthering = app.load_profile("wuthering").unwrap();
+        assert_eq!(wuthering.session_policy.as_deref(), Some("hot-restart:10"));
+    }
+
+    #[test]
+    fn persist_profile_checks_directory_against_current_preferences() {
+        let (root, mut app) = fixture("duplicate-directory");
+        let duplicate = GameProfile::new("different-id", "Duplicate", root.0.join("a").join("."));
+        assert!(app.persist_profile(duplicate).is_err());
+        assert_eq!(app.preferences().unwrap().games.len(), 2);
+    }
+
+    #[test]
     fn selection_and_other_games_detection_cannot_redirect_a_settings_form() {
         let (_root, mut app) = fixture("bindings");
         app.view.select_by_id("a");
@@ -2865,23 +3096,42 @@ mod tests {
         assert_eq!(app.settings.as_ref().unwrap().game_id, "b");
     }
 
+    fn collect_text(shape: &egui::epaint::Shape, text: &mut String) {
+        match shape {
+            egui::epaint::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text(shape, text);
+                }
+            }
+            egui::epaint::Shape::Text(shape) => {
+                text.push_str(shape.galley.text());
+                text.push('\n');
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn scan_preview_renders_the_catalog_and_select_action() {
+        let mut app =
+            LauncherApp::new(LauncherView::new(), None).with_preview(crate::Preview::Scan);
+        let context = egui::Context::default();
+        let mut first = context.run_ui(egui::RawInput::default(), |ui| app.draw_scan_report(ui));
+        first.textures_delta.clear();
+        let mut frame = context.run_ui(egui::RawInput::default(), |ui| app.draw_scan_report(ui));
+        frame.textures_delta.clear();
+        let mut text = String::new();
+        for clipped in frame.shapes {
+            collect_text(&clipped.shape, &mut text);
+        }
+        assert!(text.contains("已发现的游戏"), "{text}");
+        assert!(text.contains("选择"), "{text}");
+        assert!(!text.contains("批量自动添加"), "{text}");
+        assert!(text.contains("黑神话：悟空"), "{text}");
+    }
+
     #[test]
     fn game_list_hides_paths_and_configuration_renders_all_four_tabs() {
-        fn collect_text(shape: &egui::epaint::Shape, text: &mut String) {
-            match shape {
-                egui::epaint::Shape::Vec(shapes) => {
-                    for shape in shapes {
-                        collect_text(shape, text);
-                    }
-                }
-                egui::epaint::Shape::Text(shape) => {
-                    text.push_str(shape.galley.text());
-                    text.push('\n');
-                }
-                _ => {}
-            }
-        }
-
         let (root, mut app) = fixture("configuration-render");
         let context = egui::Context::default();
         let frames = |app: &mut LauncherApp| {

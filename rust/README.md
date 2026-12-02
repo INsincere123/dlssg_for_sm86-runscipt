@@ -1,4 +1,4 @@
-# rust/ — Rust 单 EXE 启动器（v0.2.1，M1–M10 已完成）
+# rust/ — Rust 单 EXE 启动器（v0.3.0，M1–M10 已完成）
 
 界面 + 引擎都在一个 `DlssgLauncher.exe` 里：不带参数是单窗口界面，带 `--engine` 是引擎。
 计划与任务清单见 [plan/plan.md](plan/plan.md)（源：`plan/plan.json`）。版本号取自
@@ -126,9 +126,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\pack.ps1 -Mode sr   
   如果随后又改回**本次运行开始时的名字**（净改动为零），提示与按钮直接消失，不用重启。
   点它先二次确认，再 `shutdown /r /t 10`；引擎正在跑（部署/恢复/游戏）时改名与重启都置灰。
 
-- **扫描游戏**：只扫 Steam / GOG / Epic 的平台记录与注册表（不翻全盘）。有证据的
-  （UE 打包本体或同目录自带 DLSS-G 组件、或鸣潮/异环的内置模板）直接加进列表，
-  其余进「扫描结果」等确认；每行一个「选择渲染程序」入口。
+- **扫描游戏**：先从 Steam / GOG / Epic 的平台记录与注册表发现安装位置。鸣潮、异环的
+  安装位置确认后，按内置模板自动加入主列表。选择其他游戏后，启动器在后台查找其渲染 EXE，
+  并预选唯一可信的候选。点击「确定」保存后回到主列表。
   Steam 游戏一律写成 **Steam 启动**（`steam.exe -applaunch <AppID>`，AppID 只从
   `appmanifest_*.acf` 读）；找不到 `Steam.exe` 时仍保存平台档案，部署后可等待用户手动启动。
   Epic 游戏写成 **Epic 启动**（`com.epicgames.launcher://apps/<AppName>?action=launch`，
@@ -137,7 +137,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\pack.ps1 -Mode sr   
   `C:\Program Files\Wuthering Waves`，游戏在 `C:\Games\Wuthering Waves Game`）另有一层
   **浅层兜底**：在固定磁盘前 3 层里按模板的文件夹名找，且必须 `<目录>\<渲染 EXE>` 真的存在
   才算，找到多个只报歧义；实测 3 个固定磁盘只读 317 个目录、16 毫秒左右，有目录上限并跳过系统目录。
-- **添加游戏**：手动选目录 → 扫描候选 → 确认渲染程序。目录在平台库里时自动改成平台启动：
+- **添加游戏**：浏览并选定目录后自动扫描候选，也可以直接输入路径后点「扫描目录」。
+  扫描期间可取消，扫描结果可重试。目录在平台库里时自动改成平台启动：
   Steam（`<库>\steamapps\common\<installdir>` 且有匹配清单，`Steam.exe` 取注册表或库根）或
   Epic（`LauncherInstalled.dat` 里目录对得上，写 AppName）；两个平台都对不上才保持 Direct。
   已知的平台或官方入口不可用时，部署后等待用户手动打开游戏。
@@ -197,7 +198,7 @@ DlssgLauncher.exe --ui-preview restore-ok|restore-fail|framegen|quality|scan
 cd rust
 # 引擎识别：需要 DLSSG_UE_PROBE=<游戏目录>、DLSSG_UE_PROBE_EXE=<渲染 EXE>
 cargo test -p launcher-core --lib unreal -- --ignored --nocapture probe_real_game
-# 平台扫描：读本机 Steam/GOG/Epic 记录与注册表（内置游戏带浅层兜底），打印可添加/待确认清单
+# 扫描计时：分别测量安装发现和赛马娘日服渲染 EXE 扫描，不写偏好
 cargo test -p launcher --bin DlssgLauncher scan -- --ignored --nocapture probe_real_scan
 # 显卡名称：只读枚举本机 NVIDIA 显卡、状态备份与窗口初始按钮，不写注册表
 cargo test -p launcher gpu -- --ignored --nocapture probe_real_gpu
