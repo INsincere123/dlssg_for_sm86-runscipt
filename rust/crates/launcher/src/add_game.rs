@@ -163,16 +163,14 @@ fn apply_steam_launch(profile: &mut GameProfile) -> bool {
     let Some(install) = launcher_core::steam::install_of_directory(&profile.directory) else {
         return false;
     };
-    let Some(executable) = launcher_core::steam::steam_executable_for(&install.steamapps) else {
-        return false;
-    };
     let Ok(arguments) = launcher_core::steam::launch_arguments(&install.app_id) else {
         return false;
     };
     profile.launch_mode = "Steam".to_owned();
     profile.app_id = Some(install.app_id);
     profile.launch_arguments = Some(arguments);
-    profile.launch_executable = Some(executable.display().to_string());
+    profile.launch_executable = launcher_core::steam::steam_executable_for(&install.steamapps)
+        .map(|executable| executable.display().to_string());
     profile.launcher_process_name = Some("steam.exe".to_owned());
     true
 }

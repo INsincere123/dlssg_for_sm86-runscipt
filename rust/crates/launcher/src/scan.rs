@@ -241,22 +241,11 @@ pub fn scan(launcher_root: &Path, existing: &[(String, PathBuf)]) -> ScanResult 
                         let Ok(arguments) = launcher_core::steam::launch_arguments(&app_id) else {
                             continue;
                         };
-                        // Steam 游戏必须用 steam.exe 启动；直接用游戏 EXE 会绕开 Steam
-                        // （Steamworks 游戏还会让 Steam 重启自己，注入窗口直接错过）。
-                        // 找不到 Steam.exe 时不要生成一条"写着 Steam 却直接起 EXE"的档案。
-                        let Some(executable) = platform_launcher(&game.directory) else {
-                            result.ambiguous.push(AmbiguousGame {
-                                name: game.name.clone(),
-                                directory: game.directory.clone(),
-                                source: game.source.clone(),
-                                reason: "是 Steam 游戏，但找不到 Steam.exe，无法按 Steam 启动"
-                                    .to_owned(),
-                            });
-                            continue;
-                        };
+                        // 即使 Steam.exe 暂不可用，也保留清单匹配结果，让引擎等待手动启动。
                         profile.app_id = Some(app_id);
                         profile.launch_arguments = Some(arguments);
-                        profile.launch_executable = Some(executable.display().to_string());
+                        profile.launch_executable = platform_launcher(&game.directory)
+                            .map(|executable| executable.display().to_string());
                         profile.launcher_process_name = Some("steam.exe".to_owned());
                     } else if let Some(app_name) = game.epic_app_name.clone() {
                         // Epic 游戏由 Epic 启动器按 URI 拉起，档案只需要 AppName。

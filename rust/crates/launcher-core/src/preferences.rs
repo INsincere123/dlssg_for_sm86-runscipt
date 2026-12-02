@@ -49,6 +49,9 @@ pub struct GameProfile {
     /// 官方启动器 EXE（相对游戏目录或绝对路径）；为空时直接启动渲染 EXE。
     #[serde(default)]
     pub launch_executable: Option<String>,
+    /// 用户选定的启动入口。平台元数据和自动识别结果独立保存。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_override: Option<String>,
     /// 官方启动器的进程名（默认取 `launch_executable` 的文件名）。
     #[serde(default)]
     pub launcher_process_name: Option<String>,
@@ -108,6 +111,7 @@ impl GameProfile {
             launch_arguments: None,
             config_source: None,
             launch_executable: None,
+            launch_override: None,
             launcher_process_name: None,
             config_dir: None,
             deploy_engine_ini: true,

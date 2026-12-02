@@ -618,9 +618,14 @@ fn engine_run(parsed: &Arguments) -> Result<u8, Failure> {
         dry_run: parsed.dry_run,
         skip_launch: parsed.skip_launch,
     };
-    let summary = engine::execute(&plan, &root, &options, || {
+    let summary = engine::execute(&plan, &root, &options, |manual| {
         if let (Some(request), Some(report)) = (parsed.ui_request(), parsed.report.as_deref()) {
-            if let Err(error) = handoff::publish(&request, report, handoff::Outcome::Accepted) {
+            let outcome = if manual {
+                handoff::Outcome::AcceptedManual
+            } else {
+                handoff::Outcome::Accepted
+            };
+            if let Err(error) = handoff::publish(&request, report, outcome) {
                 eprintln!("无法写入接管确认：{error}");
             }
         }

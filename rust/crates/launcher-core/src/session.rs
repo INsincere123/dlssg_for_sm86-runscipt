@@ -17,14 +17,20 @@ use crate::error::{Error, Result};
 use crate::ops::{ProcessEntry, ProcessProbe};
 use crate::path::PathContext;
 
+const PROCESS_PATH_RECHECK_WINDOW: Duration = Duration::from_secs(5);
+
 /// 可验证的进程目标。进程名仅用于标记路径不可读的候选。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExecutableTargets {
     paths: Vec<String>,
     names: Vec<String>,
 }
 
 impl ExecutableTargets {
+    pub fn has_name(&self, name: &str) -> bool {
+        matches_name(&self.names, name)
+    }
+
     pub fn new(paths: &[PathBuf]) -> Result<Self> {
         let context = PathContext::current()?;
         let mut targets = Self {
@@ -57,16 +63,15 @@ impl ExecutableTargets {
     pub fn matching<'a>(&self, entries: &'a [ProcessEntry]) -> Result<Vec<&'a ProcessEntry>> {
         let context = PathContext::current()?;
         let mut matching = Vec::new();
-        for entry in entries
-            .iter()
-            .filter(|entry| matches_name(&self.names, &entry.name))
-        {
-            let executable = entry.executable.as_ref().ok_or_else(|| {
-                Error::unavailable(format!(
-                    "无法核验进程 {}（PID {}）的完整路径",
-                    entry.name, entry.pid
-                ))
-            })?;
+        for entry in entries.iter().filter(|entry| self.has_name(&entry.name)) {
+            let executable =
+                entry
+                    .executable
+                    .as_ref()
+                    .ok_or_else(|| Error::ProcessPathUnavailable {
+                        name: entry.name.clone(),
+                        pid: entry.pid,
+                    })?;
             if self.matches(&context, executable)? {
                 matching.push(entry);
             }
@@ -91,6 +96,31 @@ impl ExecutableTargets {
                 .contains(&normalize_process_path(context, &canonical)?));
         }
         Ok(false)
+    }
+
+    /// 已确认有目标存活时可继续等。只有准备判定无目标时，未知进程才阻止会话推进。
+    pub fn running_count(&self, entries: &[ProcessEntry]) -> Result<usize> {
+        let context = PathContext::current()?;
+        let mut count = 0;
+        let mut unresolved = None;
+        for entry in entries.iter().filter(|entry| self.has_name(&entry.name)) {
+            let Some(path) = entry.executable.as_deref() else {
+                unresolved.get_or_insert(entry);
+                continue;
+            };
+            if self.matches(&context, path)? {
+                count += 1;
+            }
+        }
+        if count == 0 {
+            if let Some(entry) = unresolved {
+                return Err(Error::ProcessPathUnavailable {
+                    name: entry.name.clone(),
+                    pid: entry.pid,
+                });
+            }
+        }
+        Ok(count)
     }
 }
 
@@ -384,9 +414,22 @@ pub fn run_session_until(
     sleep: &dyn Fn(Duration),
     cancelled: &dyn Fn() -> Result<bool>,
 ) -> Result<SessionOutcome> {
+    let mut path_recheck_remaining = PROCESS_PATH_RECHECK_WINDOW;
     loop {
         let processes = probe.list()?;
-        let running = observe(&processes, spec)?;
+        let running = match observe(&processes, spec) {
+            Err(Error::ProcessPathUnavailable { .. })
+                if !path_recheck_remaining.is_zero() && !spec.poll_interval.is_zero() =>
+            {
+                // 进程可能正在退出，等下一份快照确认后再推进会话状态。
+                let delay = spec.poll_interval.min(path_recheck_remaining);
+                path_recheck_remaining -= delay;
+                sleep(delay);
+                continue;
+            }
+            result => result?,
+        };
+        path_recheck_remaining = PROCESS_PATH_RECHECK_WINDOW;
         if running.game_count == 0 && cancelled()? {
             machine.finished = Some(SessionOutcome::Cancelled);
             return Ok(SessionOutcome::Cancelled);
@@ -405,7 +448,7 @@ pub fn run_session_until(
 /// 按配置把进程列表折算成运行集合。
 pub fn observe(processes: &[ProcessEntry], spec: &SessionSpec) -> Result<RunningSet> {
     let game_count = if let Some(targets) = &spec.game_targets {
-        targets.matching(processes)?.len()
+        targets.running_count(processes)?
     } else {
         processes
             .iter()
@@ -600,6 +643,90 @@ mod tests {
         let set = observe(&processes, &spec).unwrap();
         assert_eq!(set.game_count, 1);
         assert!(set.launcher_running);
+    }
+
+    #[test]
+    fn session_rechecks_a_missing_process_path_before_reporting_exit_or_failure() {
+        use std::cell::{Cell, RefCell};
+
+        struct Snapshots(RefCell<std::vec::IntoIter<Vec<ProcessEntry>>>);
+        impl ProcessProbe for Snapshots {
+            fn list(&self) -> Result<Vec<ProcessEntry>> {
+                Ok(self.0.borrow_mut().next().expect("复查超出预期次数"))
+            }
+            fn current(&self) -> Result<ProcessEntry> {
+                unreachable!()
+            }
+            fn started_at(&self, _pid: u32) -> Result<SystemTime> {
+                unreachable!()
+            }
+        }
+
+        let spec = SessionSpec::new(SessionPolicy::FirstExit)
+            .with_game_executable(Path::new(r"D:\game\HTGame.exe"))
+            .unwrap();
+        let unresolved = vec![ProcessEntry {
+            pid: 10360,
+            name: "HTGame".to_owned(),
+            executable: None,
+            started_at: None,
+        }];
+        let run = |last_snapshot| {
+            let mut snapshots = vec![unresolved.clone(); 5];
+            snapshots.push(last_snapshot);
+            let probe = Snapshots(RefCell::new(snapshots.into_iter()));
+            let mut machine = SessionMachine::new(spec.clone(), at(0));
+            assert_eq!(machine.update(running(1, true), at(0)), None);
+            let sleeps = Cell::new(0);
+            let result = run_session(
+                &mut machine,
+                &spec,
+                &probe,
+                &crate::testing::FixedClock::at_epoch_seconds(1),
+                &|duration| {
+                    assert_eq!(duration, spec.poll_interval);
+                    sleeps.set(sleeps.get() + 1);
+                },
+            );
+            assert_eq!(sleeps.get(), 5);
+            result
+        };
+        assert_eq!(
+            run(Vec::new()).unwrap(),
+            SessionOutcome::GameExited { restarts: 0 }
+        );
+        assert!(matches!(
+            run(unresolved.clone()),
+            Err(Error::ProcessPathUnavailable { pid: 10360, .. })
+        ));
+    }
+
+    #[test]
+    fn known_live_target_keeps_the_session_waiting_with_an_unresolved_namesake() {
+        let path = PathBuf::from(r"D:\game\HTGame.exe");
+        let spec = SessionSpec::new(SessionPolicy::FirstExit)
+            .with_game_executable(&path)
+            .unwrap();
+        let entries = [
+            ProcessEntry {
+                pid: 1,
+                name: "HTGame".into(),
+                executable: None,
+                started_at: None,
+            },
+            ProcessEntry {
+                pid: 2,
+                name: "HTGame".into(),
+                executable: Some(path),
+                started_at: None,
+            },
+        ];
+        assert_eq!(observe(&entries, &spec).unwrap().game_count, 1);
+        assert!(matches!(
+            observe(&entries[..1], &spec),
+            Err(Error::ProcessPathUnavailable { pid: 1, .. })
+        ));
+        assert!(spec.game_targets.unwrap().matching(&entries).is_err());
     }
 
     #[test]

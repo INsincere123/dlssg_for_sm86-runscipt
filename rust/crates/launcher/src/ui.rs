@@ -6,7 +6,7 @@
 use eframe::egui;
 use launcher_core::preferences::{GameProfile, Preferences};
 use launcher_core::quality::EngineHost;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::handoff::{self, Command, Event, Outcome, Pending, Request};
@@ -28,9 +28,7 @@ enum RowAction {
     /// 检测到游戏在跑：强行结束进程并恢复。
     Stop(String),
     Remove(String),
-    FrameGen(String),
-    Quality(String),
-    Engine(String),
+    Configure(String),
 }
 
 /// 标题改名（双击进入）触发的动作。
@@ -125,11 +123,12 @@ pub struct LauncherApp {
     popup: Option<Popup>,
     /// 上次刷新行状态的时刻。
     last_refresh: Option<Instant>,
+    process_tracker: launcher_win::WinProcessTracker,
     /// 后台识别引擎主版本：大 EXE 要扫几秒，不能卡界面。
     detect_job: Option<DetectionJob>,
     /// 等着识别的游戏（一次只跑一个，剩下的排队）。
     detect_queue: std::collections::VecDeque<DetectionTarget>,
-    engine_dialog: Option<String>,
+    draft_detection: Option<DetectionJob>,
     /// 后台平台扫描（注册表 + 平台清单，可能要几秒）。
     scan_job: Option<std::thread::JoinHandle<crate::scan::ScanResult>>,
     /// 扫描结果窗口（有值时显示）。
@@ -232,9 +231,10 @@ impl LauncherApp {
             handoff_popups: std::collections::VecDeque::new(),
             popup: None,
             last_refresh: None,
+            process_tracker: launcher_win::WinProcessTracker::default(),
             detect_job: None,
             detect_queue: std::collections::VecDeque::new(),
-            engine_dialog: None,
+            draft_detection: None,
             scan_job: None,
             scan_report: None,
             add_game: None,
@@ -278,18 +278,23 @@ impl LauncherApp {
             .ok_or_else(|| format!("本机偏好中找不到游戏档案：{id}"))
     }
 
-    fn proxy_lock(&self, game: &str) -> Option<String> {
+    fn configuration_lock(&self, id: &str) -> Option<String> {
         if self
             .pending
             .iter()
-            .any(|request| request.request.game == game)
+            .any(|request| request.request.game == id)
         {
-            return Some("该游戏正在处理启动或恢复请求，请等请求结束后再切换代理。".to_owned());
+            return Some("该游戏正在处理启动或恢复请求，请等请求结束后再修改配置。".to_owned());
         }
-        match launcher_core::journal_store::load_for_game(&self.root, game) {
-            Ok(Some(_)) => Some("该游戏还有未清理的部署，请先恢复原状再切换代理。".to_owned()),
-            Ok(None) => None,
-            Err(error) => Some(format!("无法核验该游戏的部署记录，代理已锁定：{error}")),
+        match launcher_core::journal_store::load_for_game(&self.root, id) {
+            Ok(Some(_)) => Some("该游戏还有未清理的部署，请先恢复原状再修改配置。".to_owned()),
+            Ok(None) => self
+                .view
+                .games
+                .iter()
+                .any(|entry| entry.id == id && entry.running)
+                .then(|| "游戏正在运行，请退出后再修改配置。".to_owned()),
+            Err(error) => Some(format!("无法核验该游戏的部署记录，配置已锁定：{error}")),
         }
     }
 
@@ -301,26 +306,44 @@ impl LauncherApp {
                 return;
             }
         };
-        if view == SettingsView::Quality && EngineHost::confirmed(&profile.engine_host).is_none() {
-            self.view.notice =
-                "「画质」仅适用于已确认的 UE4/UE5。请通过「引擎」识别或校准。".to_owned();
-            return;
-        }
-        self.settings = Some(SettingsForm::from_profile(
-            view,
-            &profile,
-            self.proxy_lock(id),
-        ));
+        self.draft_detection = None;
+        let lock = self.configuration_lock(id);
+        let mut form = SettingsForm::from_profile(view, &profile, lock);
+        form.refresh_automatic_entry();
+        self.settings = Some(form);
     }
 
     fn save_settings(&mut self, form: &mut SettingsForm) -> bool {
-        form.proxy_lock = self.proxy_lock(&form.game_id);
+        form.proxy_lock = self.configuration_lock(&form.game_id);
         let result = self.update_preferences(|preferences| {
             let mut profile = preferences
                 .find(&form.game_id)
                 .cloned()
                 .ok_or_else(|| format!("无法保存，游戏档案已移除：{}", form.game_id))?;
+            let original = profile.clone();
             form.apply_to_profile(&mut profile, &self.root)?;
+            if profile != original {
+                use launcher_core::ops::ProcessProbe;
+                let paths: Vec<_> = [
+                    crate::engine::render_path(&original),
+                    crate::engine::render_path(&profile),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                let targets = launcher_core::session::ExecutableTargets::new(&paths)
+                    .map_err(|error| error.to_string())?;
+                let entries = launcher_win::WinProcessProbe
+                    .list()
+                    .map_err(|error| error.to_string())?;
+                if !targets
+                    .matching(&entries)
+                    .map_err(|error| error.to_string())?
+                    .is_empty()
+                {
+                    return Err("游戏正在运行，请退出后再修改配置。".to_owned());
+                }
+            }
             preferences.upsert(profile);
             Ok(())
         });
@@ -328,11 +351,8 @@ impl LauncherApp {
             Ok(()) => {
                 form.error = None;
                 form.dirty = false;
-                self.view.notice = format!(
-                    "「{}」的{}已保存",
-                    self.game_name(&form.game_id),
-                    form.view.title()
-                );
+                self.last_refresh = None;
+                self.view.notice = format!("「{}」的配置已保存", self.game_name(&form.game_id));
                 true
             }
             Err(error) => {
@@ -434,7 +454,6 @@ impl LauncherApp {
 
         self.draw_about(ui);
         self.draw_add_game(ui);
-        self.draw_engine_dialog(ui);
         self.draw_settings(ui);
         self.draw_gpu(ui);
 
@@ -451,6 +470,11 @@ impl LauncherApp {
             let mut name_actions: Vec<NameAction> = Vec::new();
             // 引擎正跑着哪个游戏：那一行的「恢复原状」要置灰（手动恢复会和引擎抢记录）。
             let engine_owner = self.engine_owner();
+            let waiting = self.startup_waiting(engine_owner.as_ref());
+            let manual_game = waiting
+                .as_ref()
+                .filter(|status| status.phase == crate::engine::MANUAL_START_PHASE)
+                .map(|status| status.game_id.as_str());
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for (index, entry) in self.view.games.iter().enumerate() {
                     let selected = self.view.selected == Some(index);
@@ -464,7 +488,9 @@ impl LauncherApp {
                         self.can_dispatch(Command::Restore, &id, engine_owner.as_ref());
                     ui.horizontal(|ui| {
                         // 行内操作：启动/结束并恢复在最前，恢复原状只在有遗留部署时出现，移除在最后。
-                        let running = self.view.row_running(index);
+                        let waiting_for_render =
+                            waiting.as_ref().is_some_and(|status| status.game_id == id);
+                        let running = !waiting_for_render && self.view.row_running(index);
                         let can_cancel = engine_busy_here;
                         if running || can_cancel {
                             // 检测到游戏进程：按钮变成"结束并恢复"，即使游戏是手动启动的。
@@ -545,9 +571,15 @@ impl LauncherApp {
                             }
                         } else {
                             let response = ui
-                                .selectable_label(selected, &entry.name)
+                                .selectable_label(
+                                    selected,
+                                    egui::RichText::new(&entry.name)
+                                        .size(egui::TextStyle::Body.resolve(ui.style()).size + 2.0)
+                                        .strong()
+                                        .color(ui.visuals().hyperlink_color),
+                                )
                                 .on_hover_text(format!(
-                                    "{}\n双击标题可改名（回车保存，Esc 放弃）",
+                                    "{}\n双击游戏名可改名（回车保存，Esc 放弃）",
                                     entry.summary()
                                 ));
                             if response.double_clicked() {
@@ -558,31 +590,14 @@ impl LauncherApp {
                                 select = Some(index);
                             }
                         }
-                        if ui
-                            .button("帧生成")
-                            .on_hover_text("帧生成参数、日志与代理文件")
-                            .clicked()
-                        {
-                            action = Some(RowAction::FrameGen(id.clone()));
+                        if ui.button("配置").clicked() {
+                            action = Some(RowAction::Configure(id.clone()));
                         }
-                        if ui
-                            .add_enabled(engine_host.is_some(), egui::Button::new("画质"))
-                            .on_hover_text("画质档位与自定义 INI")
-                            .on_disabled_hover_text(
-                                "仅已确认的 UE4/UE5 可调画质，请用「引擎」识别或校准",
-                            )
-                            .clicked()
-                        {
-                            action = Some(RowAction::Quality(id.clone()));
+                        if waiting_for_render {
+                            ui.label("等待游戏启动");
+                        } else {
+                            status_pill(ui, entry.status);
                         }
-                        if ui
-                            .button("引擎")
-                            .on_hover_text("识别引擎或手动校准虚幻主版本")
-                            .clicked()
-                        {
-                            action = Some(RowAction::Engine(id.clone()));
-                        }
-                        status_pill(ui, entry.status);
                         if let Some(host) = engine_host {
                             ui.label(egui::RichText::new(host.as_text()).small().weak());
                         }
@@ -608,7 +623,9 @@ impl LauncherApp {
                             }
                         });
                     });
-                    ui.label(entry.directory.display().to_string());
+                    if manual_game == Some(id.as_str()) {
+                        ui.label(egui::RichText::new("请从平时使用的入口打开游戏").small());
+                    }
                     ui.separator();
                 }
             });
@@ -720,15 +737,10 @@ impl LauncherApp {
                 self.hand_off(Command::Restore, &id);
             }
             RowAction::Remove(id) => self.remove_pending = Some(id),
-            RowAction::FrameGen(id) => {
+            RowAction::Configure(id) => {
                 self.view.select_by_id(&id);
                 self.open_settings(&id, SettingsView::FrameGen);
             }
-            RowAction::Quality(id) => {
-                self.view.select_by_id(&id);
-                self.open_settings(&id, SettingsView::Quality);
-            }
-            RowAction::Engine(id) => self.engine_dialog = Some(id),
         }
     }
     /// 移除游戏前的确认框：只从偏好里删记录，不动磁盘。
@@ -794,9 +806,7 @@ impl LauncherApp {
             .is_some_and(|form| form.game_id == id)
         {
             self.settings = None;
-        }
-        if self.engine_dialog.as_deref() == Some(id) {
-            self.engine_dialog = None;
+            self.draft_detection = None;
         }
         self.detect_queue.retain(|target| target.id != id);
         if let Some(job) = self
@@ -1572,7 +1582,7 @@ impl LauncherApp {
             entry.engine_host = host.as_text().to_owned();
         }
         if let Some(form) = self.settings.as_mut().filter(|form| form.game_id == id) {
-            form.engine_host = host.as_text().to_owned();
+            form.accept_saved_engine(host);
         }
         Ok(())
     }
@@ -1607,6 +1617,21 @@ impl LauncherApp {
         (launcher_win::process_running(status.pid) && owns_record(&status.game_id, status.pid))
             .then_some((status.game_id, status.pid))
     }
+    fn startup_waiting(
+        &self,
+        owner: Option<&(String, u32)>,
+    ) -> Option<launcher_win::ipc::StatusSnapshot> {
+        let (id, pid) = owner?;
+        let status = launcher_win::ipc::read_status(&self.report_path("status.json"))?;
+        (status.game_id == *id
+            && status.pid == *pid
+            && matches!(
+                status.phase.as_str(),
+                crate::engine::MANUAL_START_PHASE | crate::engine::DIRECT_START_PHASE
+            ))
+        .then_some(status)
+    }
+
     /// 周期性刷新所有行：状态（部署记录 + **本行**游戏进程）与全局会话占用。
     ///
     /// 以前把"全局会话在跑"写进每一行的状态，结果一款游戏在跑会让所有行都显示"运行中"，
@@ -1621,43 +1646,56 @@ impl LauncherApp {
             return;
         }
         self.last_refresh = Some(Instant::now());
-        if let Some(form) = self
-            .settings
-            .as_ref()
-            .filter(|form| form.view == SettingsView::FrameGen)
-        {
-            let lock = self.proxy_lock(&form.game_id);
+        if let Some(form) = self.settings.as_ref() {
+            let lock = self.configuration_lock(&form.game_id);
             if let Some(form) = self.settings.as_mut() {
                 form.proxy_lock = lock;
             }
         }
         self.view.session_taken = launcher_win::session_active();
         use launcher_core::ops::ProcessProbe;
-        let processes = launcher_win::WinProcessProbe.list().unwrap_or_default();
         let profiles = self
             .preferences_path
             .as_deref()
             .and_then(|path| launcher_core::preferences::load(path).ok())
             .map(|preferences| preferences.games)
             .unwrap_or_default();
-        for index in 0..self.view.games.len() {
-            let id = self.view.games[index].id.clone();
-            let directory = self.view.games[index].directory.clone();
-            let pending = launcher_core::journal_store::load_for_game(&self.root, &id)
-                .ok()
-                .flatten();
-            let profile = profiles.iter().find(|profile| profile.id == id);
-            let running = crate::engine::is_game_running(
-                profile,
-                pending.as_ref().map(|(_, journal)| journal),
-                &processes,
-            );
-            let entry = &mut self.view.games[index];
+        let rows: Vec<_> = self
+            .view
+            .games
+            .iter()
+            .map(|entry| {
+                let journal = launcher_core::journal_store::load_for_game(&self.root, &entry.id)
+                    .ok()
+                    .flatten()
+                    .map(|(_, journal)| journal);
+                let profile = profiles.iter().find(|profile| profile.id == entry.id);
+                (profile, journal)
+            })
+            .collect();
+        let render_paths: Vec<_> = rows
+            .iter()
+            .filter_map(|(profile, journal)| {
+                crate::engine::recorded_or_profile_render(*profile, journal.as_ref())
+                    .filter(|path| path.is_absolute() && path.file_stem().is_some())
+            })
+            .collect();
+        let Ok(processes) = launcher_core::session::ExecutableTargets::new(&render_paths)
+            .and_then(|targets| self.process_tracker.set_targets(targets))
+            .and_then(|()| self.process_tracker.list())
+        else {
+            return;
+        };
+        for (entry, (profile, journal)) in self.view.games.iter_mut().zip(rows) {
+            let running = crate::engine::is_game_running(profile, journal.as_ref(), &processes);
             if let Some(profile) = profile {
                 entry.engine_host.clone_from(&profile.engine_host);
             }
-            entry.status =
-                crate::view_model::derive_status(directory.is_dir(), pending.is_some(), running);
+            entry.status = crate::view_model::derive_status(
+                entry.directory.is_dir(),
+                journal.is_some(),
+                running,
+            );
             entry.running = running;
         }
     }
@@ -1729,8 +1767,17 @@ impl LauncherApp {
                     self.view.notice = format!("「{game}」的提权子进程已创建，正在等待{action}。");
                 }
                 Event::Accepted { auto_hide } => {
-                    self.view.notice = format!("引擎已接管「{game}」。");
-                    auto_park |= auto_hide;
+                    let owner = self.engine_owner();
+                    let manual = self.startup_waiting(owner.as_ref()).is_some_and(|status| {
+                        status.game_id == request.game
+                            && status.phase == crate::engine::MANUAL_START_PHASE
+                    });
+                    self.view.notice = if manual {
+                        format!("「{game}」{}", crate::engine::MANUAL_START_MESSAGE)
+                    } else {
+                        format!("引擎已接管「{game}」。")
+                    };
+                    auto_park |= auto_hide && !manual;
                 }
                 Event::Overdue => {
                     let waiting_for = if request.command == Command::Run {
@@ -1759,7 +1806,9 @@ impl LauncherApp {
                             (false, "引擎会话占用".to_owned(), message)
                         }
                         Outcome::Failed { message } => (false, format!("{action}失败"), message),
-                        Outcome::Accepted => unreachable!("接管确认由独立事件处理"),
+                        Outcome::Accepted | Outcome::AcceptedManual => {
+                            unreachable!("接管确认由独立事件处理")
+                        }
                     };
                     self.view.notice = format!("「{game}」{title}。{detail}");
                     self.last_refresh = None;
@@ -1905,50 +1954,204 @@ impl LauncherApp {
         let Some(mut form) = self.settings.take() else {
             return;
         };
+        self.poll_draft_detection(&mut form);
         let mut open = true;
         let mut save = false;
-        let title = format!("{} · {}", form.view.title(), self.game_name(&form.game_id));
+        let mut cancel = false;
+        let title = format!("配置 · {}", self.game_name(&form.game_id));
         egui::Window::new(title)
-            .id(egui::Id::unique((form.view.title(), &form.game_id)))
+            .id(egui::Id::unique(("game-settings", &form.game_id)))
             .open(&mut open)
             .default_width(560.0)
             .resizable(true)
             .show(root.ctx(), |ui| {
-                match form.view {
-                    crate::settings_form::SettingsView::FrameGen => {
-                        self.draw_frame_gen(ui, &mut form)
+                ui.horizontal(|ui| {
+                    for view in SettingsView::ALL {
+                        if ui
+                            .selectable_label(form.view == view, view.title())
+                            .clicked()
+                        {
+                            form.view = view;
+                        }
                     }
-                    crate::settings_form::SettingsView::Quality => self.draw_quality(ui, &mut form),
-                }
+                });
+                ui.separator();
+                let lock = form.proxy_lock.clone();
+                ui.add_enabled_ui(lock.is_none(), |ui| match form.view {
+                    SettingsView::FrameGen => self.draw_frame_gen(ui, &mut form),
+                    SettingsView::Quality => self.draw_quality(ui, &mut form),
+                    SettingsView::Engine => self.draw_draft_engine(ui, &mut form),
+                    SettingsView::Paths => self.draw_paths(ui, &mut form),
+                });
                 ui.separator();
                 ui.horizontal(|ui| {
-                    let blocked = if form.view == SettingsView::Quality {
-                        if !form.field_states().quality_choice {
-                            Some("引擎尚未确认为 UE4/UE5。".to_owned())
-                        } else {
-                            form.quality_directory().err()
-                        }
-                    } else {
-                        None
-                    };
-                    if ui
-                        .add_enabled(blocked.is_none(), egui::Button::new("保存"))
-                        .on_disabled_hover_text(blocked.as_deref().unwrap_or_default())
-                        .clicked()
-                    {
-                        save = true;
-                    }
+                    save = ui
+                        .add_enabled(lock.is_none(), egui::Button::new("保存"))
+                        .clicked();
+                    cancel = ui.button("取消").clicked();
                     if ui.button("校验").clicked() {
                         let _ = form.validate(&self.root);
                     }
-                    if let Some(error) = form.error.as_deref() {
-                        ui.colored_label(egui::Color32::from_rgb(0xD0, 0x4A, 0x4A), error);
-                    }
                 });
+                if let Some(error) = form.error.as_deref().or(lock.as_deref()) {
+                    ui.colored_label(egui::Color32::from_rgb(0xD0, 0x4A, 0x4A), error);
+                }
             });
-
-        if open && (!save || !self.save_settings(&mut form)) {
+        if open && !cancel && (!save || !self.save_settings(&mut form)) {
             self.settings = Some(form);
+        } else {
+            self.draft_detection = None;
+        }
+    }
+
+    fn draw_paths(&mut self, ui: &mut egui::Ui, form: &mut SettingsForm) {
+        let Some(profile) = form.draft_profile() else {
+            return;
+        };
+        ui.label(format!("游戏目录　{}", profile.directory.display()));
+        ui.horizontal(|ui| {
+            ui.label("渲染 EXE");
+            if ui.button("浏览…").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_directory(&profile.directory)
+                    .add_filter("EXE", &["exe"])
+                    .pick_file()
+                {
+                    match form.set_render_executable(&path) {
+                        Ok(()) => {
+                            form.refresh_automatic_entry();
+                            form.error = None;
+                            self.draft_detection = None;
+                        }
+                        Err(error) => form.error = Some(error),
+                    }
+                }
+            }
+        });
+        ui.label(
+            crate::engine::render_path(&profile)
+                .map_or_else(|| "未选择".to_owned(), |path| path.display().to_string()),
+        );
+        ui.horizontal(|ui| {
+            ui.label("启动入口");
+            if ui.button("浏览…").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_directory(&profile.directory)
+                    .add_filter("EXE", &["exe"])
+                    .pick_file()
+                {
+                    form.launch_override = path.display().to_string();
+                    form.dirty = true;
+                }
+            }
+            if ui
+                .add_enabled(
+                    !form.launch_override.is_empty(),
+                    egui::Button::new("恢复自动识别"),
+                )
+                .clicked()
+            {
+                form.launch_override.clear();
+                form.dirty = true;
+            }
+        });
+        ui.label(if form.launch_override.is_empty() {
+            &form.automatic_entry
+        } else {
+            &form.launch_override
+        });
+        if !form.launch_override.is_empty() && !Path::new(&form.launch_override).is_file() {
+            ui.label(format!(
+                "覆盖入口不可用。自动入口为 {}",
+                form.automatic_entry
+            ));
+        }
+    }
+
+    fn draw_draft_engine(&mut self, ui: &mut egui::Ui, form: &mut SettingsForm) {
+        let busy = self.draft_detection.is_some();
+        if ui
+            .add_enabled(
+                !busy,
+                egui::Button::new(if busy {
+                    "等待识别…"
+                } else {
+                    "识别引擎"
+                }),
+            )
+            .clicked()
+        {
+            let target = form
+                .draft_profile()
+                .ok_or_else(|| "未绑定游戏档案。".to_owned())
+                .and_then(|profile| DetectionTarget::from_profile(&profile));
+            match target.and_then(|target| {
+                let directory = target.directory.clone();
+                let executable = target.executable.clone();
+                let handle = std::thread::Builder::new()
+                    .name("settings-engine-detection".to_owned())
+                    .spawn(move || launcher_core::unreal::detect(&directory, &executable))
+                    .map_err(|error| format!("无法启动引擎识别：{error}"))?;
+                Ok(DetectionJob {
+                    target: Some(target),
+                    handle,
+                })
+            }) {
+                Ok(job) => self.draft_detection = Some(job),
+                Err(error) => form.error = Some(error),
+            }
+        }
+        if busy {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        ui.horizontal(|ui| {
+            for (choice, label) in [
+                (EngineHost::Ue4, "UE4"),
+                (EngineHost::Ue5, "UE5"),
+                (EngineHost::None, "未确认"),
+            ] {
+                if ui
+                    .selectable_label(form.engine_host == choice.as_text(), label)
+                    .clicked()
+                {
+                    form.engine_host = choice.as_text().to_owned();
+                    form.dirty = true;
+                    form.error = None;
+                    self.draft_detection = None;
+                }
+            }
+        });
+    }
+
+    fn poll_draft_detection(&mut self, form: &mut SettingsForm) {
+        if !self
+            .draft_detection
+            .as_ref()
+            .is_some_and(|job| job.handle.is_finished())
+        {
+            return;
+        }
+        let Some(job) = self.draft_detection.take() else {
+            return;
+        };
+        if !form.draft_profile().is_some_and(|profile| {
+            job.target
+                .as_ref()
+                .is_some_and(|target| target.still_matches(&profile))
+        }) {
+            return;
+        }
+        match job.handle.join() {
+            Ok(detection) => match (detection.major, detection.conflict) {
+                (Some(major @ (4 | 5)), false) => {
+                    form.engine_host = format!("UE{major}");
+                    form.dirty = true;
+                    form.error = None;
+                }
+                _ => form.error = Some(format!("{}（{}）", detection.text(), detection.source)),
+            },
+            Err(_) => form.error = Some("引擎识别线程异常结束。".to_owned()),
         }
     }
 
@@ -2276,82 +2479,9 @@ impl LauncherApp {
             });
     }
 
-    /// 引擎识别与校准独立于画质入口，始终绑定打开该窗口的游戏。
-    fn draw_engine_dialog(&mut self, root: &mut egui::Ui) {
-        let Some(id) = self.engine_dialog.clone() else {
-            return;
-        };
-        let Some(entry) = self.view.games.iter().find(|entry| entry.id == id) else {
-            self.engine_dialog = None;
-            return;
-        };
-        let name = entry.name.clone();
-        let host = EngineHost::confirmed(&entry.engine_host);
-        let busy = self.detection_pending(&id);
-        let mut open = true;
-        let mut detect = false;
-        let mut manual = None;
-        egui::Window::new(format!("引擎 · {name}"))
-            .id(egui::Id::unique(("game-engine", &id)))
-            .open(&mut open)
-            .show(root.ctx(), |ui| {
-                ui.label(format!(
-                    "当前引擎：{}",
-                    host.map_or("未确认", EngineHost::as_text)
-                ));
-                detect = ui
-                    .add_enabled(
-                        !busy,
-                        egui::Button::new(if busy {
-                            "等待识别…"
-                        } else {
-                            "识别引擎"
-                        }),
-                    )
-                    .on_hover_text("检查引擎版本文件和渲染 EXE，证据不足或冲突时保留原值")
-                    .clicked();
-                ui.label("仅在已确认游戏使用虚幻引擎时选择 UE4 或 UE5。");
-                ui.horizontal(|ui| {
-                    for (choice, label) in [
-                        (EngineHost::Ue4, "UE4"),
-                        (EngineHost::Ue5, "UE5"),
-                        (EngineHost::None, "未确认"),
-                    ] {
-                        let selected = if choice == EngineHost::None {
-                            host.is_none()
-                        } else {
-                            host == Some(choice)
-                        };
-                        if ui.selectable_label(selected, label).clicked() {
-                            manual = Some(choice);
-                        }
-                    }
-                });
-            });
-        if !open {
-            self.engine_dialog = None;
-        }
-        if detect {
-            match self
-                .load_profile(&id)
-                .and_then(|profile| DetectionTarget::from_profile(&profile))
-            {
-                Ok(target) => self.start_detection(target),
-                Err(error) => self.view.notice = error,
-            }
-        }
-        if let Some(host) = manual {
-            self.view.notice = match self.write_engine_host(&id, host, None) {
-                Ok(()) if host == EngineHost::None => format!("「{name}」的引擎已设为未确认"),
-                Ok(()) => format!("「{name}」的引擎已校准为 {}", host.as_text()),
-                Err(error) => error,
-            };
-        }
-    }
-
     fn draw_quality(&mut self, ui: &mut egui::Ui, form: &mut SettingsForm) {
         let Some(host) = EngineHost::confirmed(&form.engine_host) else {
-            ui.label("仅已确认的 UE4/UE5 支持画质调整。请在游戏行的「引擎」里校准。");
+            ui.label("仅已确认的 UE4/UE5 支持画质调整。请在「配置 → 引擎」校准。");
             return;
         };
         ui.label(format!("引擎版本：{}", host.as_text()));
@@ -2709,10 +2839,93 @@ mod tests {
         app.apply_detection(&target, &detected);
         assert_eq!(app.load_profile("b").unwrap().engine_host, "none");
         app.open_settings("b", SettingsView::Quality);
-        assert!(app.settings.is_none());
+        assert!(!app.settings.as_ref().unwrap().field_states().quality_choice);
         app.write_engine_host("b", EngineHost::Ue5, None).unwrap();
         app.open_settings("b", SettingsView::Quality);
         assert_eq!(app.settings.as_ref().unwrap().game_id, "b");
+    }
+
+    #[test]
+    fn game_list_hides_paths_and_configuration_renders_all_four_tabs() {
+        fn collect_text(shape: &egui::epaint::Shape, text: &mut String) {
+            match shape {
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect_text(shape, text);
+                    }
+                }
+                egui::epaint::Shape::Text(shape) => {
+                    text.push_str(shape.galley.text());
+                    text.push('\n');
+                }
+                _ => {}
+            }
+        }
+
+        let (root, mut app) = fixture("configuration-render");
+        let context = egui::Context::default();
+        let frames = |app: &mut LauncherApp| {
+            let mut output = None;
+            for _ in 0..2 {
+                let mut frame = context.run_ui(egui::RawInput::default(), |ui| app.draw(ui));
+                frame.textures_delta.clear();
+                output = Some(frame);
+            }
+            let mut text = String::new();
+            for clipped in output.unwrap().shapes {
+                collect_text(&clipped.shape, &mut text);
+            }
+            text
+        };
+        let list = frames(&mut app);
+        assert!(list.contains("配置"), "{list}");
+        assert!(!list.contains(root.0.to_str().unwrap()), "{list}");
+        app.open_settings("a", SettingsView::FrameGen);
+        let configuration = frames(&mut app);
+        for tab in SettingsView::ALL {
+            assert!(configuration.contains(tab.title()), "{configuration}");
+        }
+        app.settings.as_mut().unwrap().view = SettingsView::Paths;
+        let paths = frames(&mut app);
+        assert!(
+            paths.contains("渲染 EXE") && paths.contains("启动入口"),
+            "{paths}"
+        );
+    }
+
+    #[test]
+    fn configuration_saves_multiple_tabs_and_clears_the_start_override() {
+        let (root, mut app) = fixture("configuration-tabs");
+        app.open_settings("a", SettingsView::FrameGen);
+        let mut form = app.settings.take().unwrap();
+        let previous = DetectionTarget::from_profile(&form.draft_profile().unwrap()).unwrap();
+        let directory = root.0.join("a");
+        let render = directory.join("NewGame.exe");
+        let launch = directory.join("Official.exe");
+        std::fs::write(&render, b"MZ").unwrap();
+        std::fs::write(&launch, b"MZ").unwrap();
+        form.set_proxy(2);
+        form.view = SettingsView::Paths;
+        form.set_render_executable(&render).unwrap();
+        assert!(!previous.still_matches(&form.draft_profile().unwrap()));
+        form.launch_override = launch.display().to_string();
+        form.view = SettingsView::Engine;
+        form.engine_host = "UE5".to_owned();
+        app.view.select_by_id("b");
+        assert!(app.save_settings(&mut form), "{:?}", form.error);
+        let saved = app.load_profile("a").unwrap();
+        assert_eq!(saved.proxy_index, 2);
+        assert_eq!(saved.engine_host, "UE5");
+        assert_eq!(saved.render_executable.as_deref(), Some("NewGame.exe"));
+        assert_eq!(saved.launch_override.as_deref(), launch.to_str());
+        assert_eq!(app.load_profile("b").unwrap().proxy_index, 1);
+
+        app.open_settings("a", SettingsView::FrameGen);
+        let mut cancelled = app.settings.take().unwrap();
+        cancelled.launch_override.clear();
+        assert_eq!(app.load_profile("a").unwrap(), saved);
+        assert!(app.save_settings(&mut cancelled), "{:?}", cancelled.error);
+        assert_eq!(app.load_profile("a").unwrap().launch_override, None);
     }
 
     #[test]

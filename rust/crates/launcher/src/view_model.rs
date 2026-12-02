@@ -59,16 +59,7 @@ pub struct GameEntry {
 
 impl GameEntry {
     pub fn summary(&self) -> String {
-        if self.directory.as_os_str().is_empty() {
-            format!("{} · 未定位目录 · {}", self.name, self.status.text())
-        } else {
-            format!(
-                "{} · {} · {}",
-                self.name,
-                self.directory.display(),
-                self.status.text()
-            )
-        }
+        format!("{} · {}", self.name, self.status.text())
     }
 }
 
@@ -264,10 +255,7 @@ mod tests {
         assert!(GameStatus::NeedsRestore.can_restore());
 
         let located = entry("wuwa", "鸣潮", GameStatus::Ready);
-        assert!(located.summary().contains("D:\\Games\\鸣潮"));
-        let mut missing = located.clone();
-        missing.directory = PathBuf::new();
-        assert!(missing.summary().contains("未定位目录"));
+        assert_eq!(located.summary(), "鸣潮 · 未部署（可启动）");
     }
 
     #[test]

@@ -33,6 +33,8 @@ pub enum Error {
     Unsupported { what: String, value: String },
     /// 当前环境做不到（例如没有创建符号链接的特权）。
     Unavailable { what: String },
+    /// 快照中的同名进程存在，但无法读取完整 EXE 路径。
+    ProcessPathUnavailable { name: String, pid: u32 },
 }
 
 impl Error {
@@ -106,6 +108,9 @@ impl Display for Error {
                 write!(formatter, "不支持的{what}：{value}")
             }
             Error::Unavailable { what } => write!(formatter, "当前环境无法完成：{what}"),
+            Error::ProcessPathUnavailable { name, pid } => {
+                write!(formatter, "无法核验进程 {name}（PID {pid}）的完整路径")
+            }
         }
     }
 }

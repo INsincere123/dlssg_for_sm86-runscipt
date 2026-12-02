@@ -33,7 +33,7 @@ use launcher_core::quality::{EngineHost, QualityTier};
 use launcher_core::resources::PROXY_NAMES;
 use launcher_core::settings::{EngineKind, Preset, RuntimeMode, Settings, SuperResolutionMode};
 
-/// 两个视图。
+/// 单款游戏配置窗口的标签页。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsView {
     /// 帧生成参数、日志与代理文件。
@@ -41,13 +41,19 @@ pub enum SettingsView {
     FrameGen,
     /// 画质档位与自定义 INI。
     Quality,
+    Engine,
+    Paths,
 }
 
 impl SettingsView {
+    pub const ALL: [Self; 4] = [Self::FrameGen, Self::Quality, Self::Engine, Self::Paths];
+
     pub fn title(self) -> &'static str {
         match self {
             Self::FrameGen => "帧生成",
             Self::Quality => "画质",
+            Self::Engine => "引擎",
+            Self::Paths => "路径",
         }
     }
 }
@@ -82,7 +88,7 @@ pub struct ProxyOption {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsForm {
     pub game_id: String,
-    /// 当前视图；保存时按视图决定要不要写画质字段。
+    /// 当前标签页。
     pub view: SettingsView,
     pub settings: Settings,
     /// 代理编号 1..6。
@@ -94,6 +100,10 @@ pub struct SettingsForm {
     pub custom_ini_path: String,
     /// 引擎宿主：`none` / `UE4` / `UE5`（只展示 + 校准结果来自偏好）。
     pub engine_host: String,
+    original: Option<Box<GameProfile>>,
+    pub render_executable: String,
+    pub launch_override: String,
+    pub automatic_entry: String,
     /// 有值时显示禁止更换代理的原因。
     pub proxy_lock: Option<String>,
     pub config_directory: String,
@@ -115,6 +125,10 @@ impl SettingsForm {
             quality_tier: QualityTier::default(),
             custom_ini_path: String::new(),
             engine_host: "none".to_owned(),
+            original: None,
+            render_executable: String::new(),
+            launch_override: String::new(),
+            automatic_entry: String::new(),
             proxy_lock: None,
             config_directory: String::new(),
             deploy_engine_ini: true,
@@ -136,6 +150,9 @@ impl SettingsForm {
         form.original_proxy_index = form.proxy_index;
         form.quality_tier = QualityTier::from_text(&profile.quality_tier).unwrap_or_default();
         form.engine_host = profile.engine_host.clone();
+        form.original = Some(Box::new(profile.clone()));
+        form.render_executable = profile.render_executable.clone().unwrap_or_default();
+        form.launch_override = profile.launch_override.clone().unwrap_or_default();
         form.proxy_lock = proxy_lock;
         form.config_directory = profile.config_dir.clone().unwrap_or_default();
         form.deploy_engine_ini = profile.deploy_engine_ini;
@@ -203,6 +220,8 @@ impl SettingsForm {
         let result = match self.view {
             SettingsView::FrameGen => self.settings.validate().map_err(|error| error.to_string()),
             SettingsView::Quality => self.quality_paths(root).map(|_| ()),
+            SettingsView::Engine => Ok(()),
+            SettingsView::Paths => self.validate_paths(),
         };
         self.error = result.err();
         self.error.is_none()
@@ -293,7 +312,7 @@ impl SettingsForm {
     /// 画质配置源：`05-自定义` 用填的路径，其余按 UE 版本落到通用分类目录。
     pub fn quality_source(&self, root: &Path) -> Result<PathBuf, String> {
         let host = EngineHost::confirmed(&self.engine_host)
-            .ok_or_else(|| "尚未确认 UE4/UE5，请从游戏行的「引擎」入口校准。".to_owned())?;
+            .ok_or_else(|| "尚未确认 UE4/UE5，请在「配置 → 引擎」校准。".to_owned())?;
         if self.quality_tier == QualityTier::Tier5 {
             let text = self.custom_ini_path.trim();
             if text.is_empty() {
@@ -337,34 +356,150 @@ impl SettingsForm {
         Ok(directory)
     }
 
-    /// 只写当前视图拥有的字段。代理改动使用保存时复查的部署状态。
-    pub fn apply_to_profile(&self, profile: &mut GameProfile, root: &Path) -> Result<(), String> {
-        if profile.id != self.game_id {
-            return Err("表单与游戏档案不匹配。".to_owned());
+    pub fn draft_profile(&self) -> Option<GameProfile> {
+        let mut profile = self.original.as_deref()?.clone();
+        profile.render_executable = optional_text(&self.render_executable);
+        profile.launch_override = optional_text(&self.launch_override);
+        profile.engine_host.clone_from(&self.engine_host);
+        Some(profile)
+    }
+
+    pub fn set_render_executable(&mut self, path: &Path) -> Result<(), String> {
+        let original = self.original.as_deref().ok_or("未绑定游戏档案。")?;
+        let relative = path
+            .strip_prefix(&original.directory)
+            .map_err(|_| "请选择游戏目录内的渲染 EXE。".to_owned())?
+            .display()
+            .to_string();
+        Self::validate_render(original, &relative)?;
+        if self.render_executable != relative {
+            self.render_executable = relative;
+            self.engine_host = EngineHost::None.as_text().to_owned();
+            self.dirty = true;
         }
-        if self.view == SettingsView::FrameGen {
+        Ok(())
+    }
+
+    fn validate_render(profile: &GameProfile, relative: &str) -> Result<(), String> {
+        let context =
+            launcher_core::path::PathContext::current().map_err(|error| error.to_string())?;
+        let path = launcher_core::direct::resolve_executable(
+            &context,
+            &profile.directory,
+            relative,
+            "渲染程序",
+        )
+        .map_err(|error| error.to_string())?;
+        if !path.is_file() {
+            return Err("请选择现有的渲染 EXE。".to_owned());
+        }
+        Ok(())
+    }
+
+    pub fn refresh_automatic_entry(&mut self) {
+        self.automatic_entry = self
+            .draft_profile()
+            .and_then(|mut profile| {
+                profile.launch_override = None;
+                let render = crate::engine::render_path(&profile)?;
+                Some(crate::engine::resolve_launch_entry(&profile, &render).description())
+            })
+            .unwrap_or_else(|| "请先选择渲染 EXE".to_owned());
+    }
+
+    pub fn accept_saved_engine(&mut self, host: EngineHost) {
+        if let Some(original) = self.original.as_mut() {
+            if self.engine_host == original.engine_host
+                && self.render_executable
+                    == original.render_executable.as_deref().unwrap_or_default()
+            {
+                self.engine_host = host.as_text().to_owned();
+                original.engine_host.clone_from(&self.engine_host);
+            }
+        }
+    }
+
+    fn validate_paths(&self) -> Result<(), String> {
+        let profile = self.draft_profile().ok_or("未绑定游戏档案。")?;
+        let original = self.original.as_deref().ok_or("未绑定游戏档案。")?;
+        if profile.render_executable != original.render_executable {
+            Self::validate_render(&profile, &self.render_executable)?;
+        }
+        if profile.launch_override != original.launch_override
+            && profile
+                .launch_override
+                .as_deref()
+                .is_some_and(|text| !valid_exe(Path::new(text)))
+        {
+            return Err("请选择现有的启动入口 EXE。".to_owned());
+        }
+        Ok(())
+    }
+
+    /// 将有改动的字段合并到最新档案，所有校验通过后一次性提交。
+    pub fn apply_to_profile(&self, profile: &mut GameProfile, root: &Path) -> Result<(), String> {
+        let original = self.original.as_deref().ok_or("未绑定游戏档案。")?;
+        if profile.id != self.game_id || profile.directory != original.directory {
+            return Err("游戏档案已变化，请重新打开配置。".to_owned());
+        }
+        let draft = self.draft_profile().ok_or("未绑定游戏档案。")?;
+        let proxy_changed = self.proxy_index != self.original_proxy_index;
+        let settings_changed =
+            original.settings.as_ref().cloned().unwrap_or_default() != self.settings;
+        let render_changed = draft.render_executable != original.render_executable;
+        let launch_changed = draft.launch_override != original.launch_override;
+        let engine_changed = draft.engine_host != original.engine_host || render_changed;
+        let quality_changed = self.quality_tier
+            != QualityTier::from_text(&original.quality_tier).unwrap_or_default()
+            || self.config_directory != original.config_dir.as_deref().unwrap_or_default()
+            || (self.quality_tier == QualityTier::Tier5
+                && (original.quality_tier != "Tier5"
+                    || original.config_source.as_deref().unwrap_or_default()
+                        != self.custom_ini_path));
+        if proxy_changed
+            || settings_changed
+            || render_changed
+            || launch_changed
+            || engine_changed
+            || quality_changed
+        {
+            if let Some(reason) = &self.proxy_lock {
+                return Err(reason.clone());
+            }
+        }
+        if (engine_changed || quality_changed)
+            && (profile.engine_host != original.engine_host
+                || profile.render_executable != original.render_executable)
+        {
+            return Err("渲染程序或引擎版本已变化，请重新打开配置。".to_owned());
+        }
+        self.validate_paths()?;
+        let mut updated = profile.clone();
+        if settings_changed {
             self.settings
                 .validate()
                 .map_err(|error| error.to_string())?;
-            if self.proxy_index != self.original_proxy_index {
-                if let Some(reason) = &self.proxy_lock {
-                    return Err(reason.clone());
-                }
-                profile.proxy_index = self.proxy_index;
-            }
-            profile.settings = Some(self.settings.clone());
-            return Ok(());
+            updated.settings = Some(self.settings.clone());
         }
-        if EngineHost::confirmed(&self.engine_host) != EngineHost::confirmed(&profile.engine_host) {
-            return Err("引擎版本已变化，请重新打开画质窗口。".to_owned());
+        if proxy_changed {
+            updated.proxy_index = self.proxy_index;
         }
-        if !profile.deploy_engine_ini {
-            return Err("该档案关闭了 Engine.ini 部署，画质设置无法应用。".to_owned());
+        if render_changed {
+            updated.render_executable = draft.render_executable;
         }
-        let (path, directory) = self.quality_paths(root)?;
-        profile.quality_tier = self.quality_tier.as_text().to_owned();
-        profile.config_source = Some(path.display().to_string());
-        profile.config_dir = Some(directory.display().to_string());
+        if launch_changed {
+            updated.launch_override = draft.launch_override;
+        }
+        if engine_changed {
+            updated.engine_host = draft.engine_host;
+        }
+        if quality_changed {
+            let (path, directory) = self.quality_paths(root)?;
+            updated.quality_tier = self.quality_tier.as_text().to_owned();
+            updated.config_source = Some(path.display().to_string());
+            updated.config_dir = Some(directory.display().to_string());
+        }
+        *profile = updated;
         Ok(())
     }
 
@@ -395,6 +530,19 @@ impl SettingsForm {
         }
         Ok((path, directory))
     }
+}
+
+fn optional_text(text: &str) -> Option<String> {
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+fn valid_exe(path: &Path) -> bool {
+    path.is_absolute()
+        && path.is_file()
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
 }
 
 impl ProxyOption {
@@ -814,7 +962,7 @@ mod tests {
         profile.engine_host = "UE5".to_owned();
         profile.config_source = Some(r"D:\keep\Engine.ini".to_owned());
         let mut form = SettingsForm::from_profile(SettingsView::Quality, &profile, None);
-        form.set_quality(QualityTier::Tier2);
+        form.set_quality(QualityTier::Tier1);
         let error = form
             .apply_to_profile(&mut profile, &root)
             .expect_err("缺文件应拒绝");
