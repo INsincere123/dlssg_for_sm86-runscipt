@@ -144,6 +144,9 @@ pub struct Preferences {
     pub version: u32,
     #[serde(default)]
     pub games: Vec<GameProfile>,
+    /// 自动启动确认后将主窗口收进托盘。
+    #[serde(default = "default_true")]
+    pub auto_hide: bool,
     /// 显卡名称切换的本机记忆；没有就是"还没成功切换过"。
     #[serde(default)]
     pub gpu: Option<GpuPreference>,
@@ -159,6 +162,7 @@ impl Default for Preferences {
             version: SCHEMA_VERSION,
             launcher_root: None,
             games: Vec::new(),
+            auto_hide: true,
             gpu: None,
         }
     }
@@ -247,6 +251,7 @@ mod tests {
         let path = scratch("missing");
         let preferences = load(&path).expect("读取");
         assert!(preferences.games.is_empty());
+        assert!(preferences.auto_hide);
         assert_eq!(preferences.version, SCHEMA_VERSION);
     }
 
@@ -254,6 +259,7 @@ mod tests {
     fn save_then_load_round_trips_and_leaves_no_temp() {
         let path = scratch("round-trip");
         let mut preferences = Preferences::default();
+        preferences.auto_hide = false;
         preferences.upsert(GameProfile::new(
             "steam-2358720",
             "黑神话：悟空",
@@ -278,6 +284,7 @@ mod tests {
         .expect("写");
         let preferences = load(&path).expect("读取");
         assert_eq!(preferences.games.len(), 1);
+        assert!(preferences.auto_hide);
         let game = &preferences.games[0];
         assert_eq!(game.launch_mode, "Steam", "缺失字段用默认值");
         assert_eq!(game.engine_host, "none");

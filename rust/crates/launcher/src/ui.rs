@@ -121,6 +121,7 @@ pub struct LauncherApp {
     settings: Option<crate::settings_form::SettingsForm>,
     /// 偏好文件路径，保存时用。
     preferences_path: Option<std::path::PathBuf>,
+    auto_hide: bool,
     /// 单实例"再来一次"的激活事件：收到信号就把窗口叫到最前。
     activation: Option<launcher_win::activate::ActivationEvent>,
     /// 激活等待线程是否已经起来（需要 `egui::Context`，第一帧才有）。
@@ -177,6 +178,9 @@ impl LauncherApp {
 
     pub fn with_preferences(mut self, path: Option<std::path::PathBuf>) -> Self {
         self.preferences_path = path;
+        if let Ok(preferences) = self.preferences() {
+            self.auto_hide = preferences.auto_hide;
+        }
         self
     }
 
@@ -234,6 +238,7 @@ impl LauncherApp {
             first_frame_ms: None,
             settings: None,
             preferences_path: None,
+            auto_hide: Preferences::default().auto_hide,
             activation: None,
             activation_started: false,
             activate_pending: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -455,6 +460,20 @@ impl LauncherApp {
                 }
                 if ui.button("关于").clicked() {
                     self.show_about = true;
+                }
+                let mut auto_hide = self.auto_hide;
+                if ui
+                    .checkbox(&mut auto_hide, "自动隐藏")
+                    .on_hover_text("游戏启动后，启动器自动进入后台")
+                    .changed()
+                {
+                    match self.update_preferences(|preferences| {
+                        preferences.auto_hide = auto_hide;
+                        Ok(())
+                    }) {
+                        Ok(()) => self.auto_hide = auto_hide,
+                        Err(error) => self.view.notice = error,
+                    }
                 }
                 if !self.view.notice.is_empty() {
                     ui.separator();
@@ -2962,6 +2981,7 @@ impl eframe::App for LauncherApp {
                 self.exit_to_tray(host, quit);
             }
         } else if let Some(host) = self.tray_host
+            && self.auto_hide
             && auto_park
             && self.park_blocker().is_none()
         {
