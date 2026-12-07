@@ -116,6 +116,7 @@ fn quote_arg(arg: &str) -> String {
 #[serde(tag = "status", rename_all = "kebab-case")]
 pub enum Outcome {
     Accepted,
+    AcceptedManual,
     Completed { message: String },
     SessionBusy { message: String },
     Failed { message: String },
@@ -134,7 +135,7 @@ fn accepted_path(report: &Path) -> PathBuf {
 
 pub fn publish(request: &Request, report: &Path, outcome: Outcome) -> Result<()> {
     let accepted;
-    let path = if outcome == Outcome::Accepted {
+    let path = if matches!(outcome, Outcome::Accepted | Outcome::AcceptedManual) {
         accepted = accepted_path(report);
         accepted.as_path()
     } else {
@@ -334,13 +335,16 @@ impl Pending {
             } => match child.try_wait() {
                 Ok(Some(code)) => Some(read_finished(&self.request, &self.report, child.pid, code)),
                 Ok(None) => {
-                    let confirmed =
-                        !progress.accepted && is_accepted(&self.request, &self.report, child.pid);
+                    let accepted = if progress.accepted {
+                        None
+                    } else {
+                        accepted_outcome(&self.request, &self.report, child.pid)
+                    };
                     progress.poll(
-                        confirmed,
+                        accepted.is_some(),
                         since.elapsed(),
                         self.request.command.feedback_timeout(),
-                        self.auto_hide,
+                        self.auto_hide && accepted != Some(Outcome::AcceptedManual),
                     )
                 }
                 Err(error) if !progress.overdue => {
@@ -355,11 +359,12 @@ impl Pending {
     }
 }
 
-fn is_accepted(request: &Request, report: &Path, pid: u32) -> bool {
-    request.command == Command::Run
-        && pid != 0
-        && !report.exists()
-        && read_matching(&accepted_path(report), request, pid) == Some(Outcome::Accepted)
+fn accepted_outcome(request: &Request, report: &Path, pid: u32) -> Option<Outcome> {
+    if request.command != Command::Run || pid == 0 || report.exists() {
+        return None;
+    }
+    read_matching(&accepted_path(report), request, pid)
+        .filter(|outcome| matches!(outcome, Outcome::Accepted | Outcome::AcceptedManual))
 }
 
 fn read_finished(request: &Request, report: &Path, pid: u32, code: u32) -> Event {
@@ -367,7 +372,7 @@ fn read_finished(request: &Request, report: &Path, pid: u32, code: u32) -> Event
         Outcome::Completed { .. } => code == 0,
         Outcome::SessionBusy { .. } => code == u32::from(crate::EXIT_SESSION_BUSY),
         Outcome::Failed { .. } => code != 0,
-        Outcome::Accepted => false,
+        Outcome::Accepted | Outcome::AcceptedManual => false,
     });
     match outcome {
         Some(outcome) => Event::Finished(outcome),
@@ -423,6 +428,28 @@ mod tests {
     }
 
     #[test]
+    fn manual_wait_acknowledges_the_bound_child_without_hiding_the_window() {
+        let request = Request::new("fixture", Command::Run);
+        let logs = std::env::temp_dir().join(format!("dlssg-handoff-{}", request.id));
+        let report = request.report_path(&logs);
+        let pid = std::process::id();
+        publish(&request, &report, Outcome::AcceptedManual).unwrap();
+        let accepted = accepted_outcome(&request, &report, pid);
+        assert_eq!(accepted, Some(Outcome::AcceptedManual));
+        assert!(accepted_outcome(&request, &report, pid + 1).is_none());
+        assert_eq!(
+            Progress::default().poll(
+                accepted.is_some(),
+                Duration::ZERO,
+                Duration::from_secs(15),
+                accepted != Some(Outcome::AcceptedManual),
+            ),
+            Some(Event::Accepted { auto_hide: false }),
+        );
+        let _ = std::fs::remove_dir_all(&logs);
+    }
+
+    #[test]
     fn rejects_stale_identity_and_accepts_only_the_bound_child_once() {
         let request = Request::new("nte", Command::Run);
         let logs = std::env::temp_dir().join(format!("dlssg-handoff-{}", request.id));
@@ -431,15 +458,15 @@ mod tests {
         stale.id = Request::new("nte", Command::Run).id;
         publish(&stale, &report, Outcome::Accepted).unwrap();
         let pid = std::process::id();
-        assert!(!is_accepted(&request, &report, pid));
+        assert!(!accepted_outcome(&request, &report, pid).is_some());
         publish(&request, &report, Outcome::Accepted).unwrap();
-        assert!(!is_accepted(&request, &report, pid + 1));
-        assert!(is_accepted(&request, &report, pid));
+        assert!(accepted_outcome(&request, &report, pid + 1).is_none());
+        assert!(accepted_outcome(&request, &report, pid).is_some());
         let busy = Outcome::SessionBusy {
             message: "已占用".into(),
         };
         publish(&request, &report, busy.clone()).unwrap();
-        assert!(!is_accepted(&request, &report, pid));
+        assert!(!accepted_outcome(&request, &report, pid).is_some());
         assert_eq!(
             read_finished(&request, &report, pid, u32::from(crate::EXIT_SESSION_BUSY)),
             Event::Finished(busy)

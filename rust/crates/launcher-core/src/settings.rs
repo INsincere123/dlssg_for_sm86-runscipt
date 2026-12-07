@@ -2,9 +2,9 @@
 //!
 //! 两部分：
 //!
-//! 1. **12 键模型**（步 12）：结构化设置 → 生成完整的 `dlssg_sm86` 运行配置文本。
+//! 1. **结构化配置模型**（步 12）：结构化设置 → 生成完整的 `dlssg_sm86` 运行配置文本。
 //!    与现有 PowerShell 的关系见 PARITY D-2：模板只有 8 键、默认 `5/2/2`，
-//!    这里按 0.4.2 发行配置对齐到 **12 键、`3/1/1`**，属于记录在案的有意偏离。
+//!    这里按 0.4.3 配置扩展 SR/RR、逐档覆写与诊断；旧默认 `3/1/1` 保留，属于记录在案的有意偏离。
 //! 2. **诊断模板**（步 13）：`Set-LauncherDiagnosticOptions` 与
 //!    `Test-LauncherDiagnosticOptionsText` 的等价实现，用于生成临时诊断 INI
 //!    与"无记录回收"时的精确文本识别。
@@ -77,19 +77,31 @@ pub enum SuperResolutionMode {
     LInt8,
     MFp16,
     LFp16,
+    AutoPerf,
+    AutoInt8,
+    MPerf,
+    LPerf,
 }
 
 impl SuperResolutionMode {
-    pub const ALL: [SuperResolutionMode; 5] = [
+    pub const ALL: [SuperResolutionMode; 9] = [
         SuperResolutionMode::Off,
         SuperResolutionMode::MInt8,
         SuperResolutionMode::LInt8,
         SuperResolutionMode::MFp16,
         SuperResolutionMode::LFp16,
+        Self::AutoPerf,
+        Self::AutoInt8,
+        Self::MPerf,
+        Self::LPerf,
     ];
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::AutoPerf => "Auto-PERF",
+            Self::AutoInt8 => "Auto-INT8",
+            Self::MPerf => "M-PERF",
+            Self::LPerf => "L-PERF",
             SuperResolutionMode::Off => "Off",
             SuperResolutionMode::MInt8 => "M-INT8",
             SuperResolutionMode::LInt8 => "L-INT8",
@@ -100,6 +112,10 @@ impl SuperResolutionMode {
 
     pub fn parse(value: &str) -> Result<Self> {
         match value.trim() {
+            "Auto-PERF" => Ok(Self::AutoPerf),
+            "Auto-INT8" => Ok(Self::AutoInt8),
+            "M-PERF" => Ok(Self::MPerf),
+            "L-PERF" => Ok(Self::LPerf),
             "Off" => Ok(SuperResolutionMode::Off),
             "M-INT8" => Ok(SuperResolutionMode::MInt8),
             "L-INT8" => Ok(SuperResolutionMode::LInt8),
@@ -212,11 +228,84 @@ impl RuntimeMode {
     }
 }
 
+// 0.4.3 modes retain their INI spelling independently of preference enum names.
+macro_rules! ini_enum {
+    ($name:ident, $default:ident, $($variant:ident => $text:literal),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        pub enum $name { $($variant),+ }
+        impl Default for $name { fn default() -> Self { Self::$default } }
+        impl $name {
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+            pub fn as_str(self) -> &'static str { match self { $(Self::$variant => $text),+ } }
+            pub fn parse(value: &str) -> Result<Self> {
+                match value.trim() { $($text => Ok(Self::$variant)),+, other => Err(Error::invalid(format!("{} 取值非法：{other}", stringify!($name)))) }
+            }
+        }
+    };
+}
+ini_enum!(AccelerationMode, Quality, Quality => "Quality", Performance => "Performance");
+ini_enum!(RayReconstructionMode, Off, Off => "Off", Mixed => "Mixed", Performance => "Performance");
+ini_enum!(SrTierMode, Auto, Auto => "Auto", Native => "Native", Off => "Off", MPerf => "M-PERF", LPerf => "L-PERF", MInt8 => "M-INT8", LInt8 => "L-INT8", MFp16 => "M-FP16", LFp16 => "L-FP16");
+pub const SR_TIER_KEYS: [&str; 6] = [
+    "TierDLAA",
+    "TierQuality",
+    "TierBalanced",
+    "TierPerformance",
+    "TierUltraPerformance",
+    "TierUltraQuality",
+];
+
+/// Supported Win32 virtual-key spelling from the 0.4.3 README.
+pub fn valid_toggle_key(value: &str) -> bool {
+    let value = value.trim().to_ascii_uppercase();
+    if value.is_empty() || value == "0" {
+        return true;
+    }
+    if value.len() == 1 && value.as_bytes()[0].is_ascii_alphanumeric() {
+        return true;
+    }
+    if let Some(n) = value.strip_prefix('F').and_then(|n| n.parse::<u8>().ok()) {
+        return (1..=24).contains(&n);
+    }
+    if [
+        "INSERT",
+        "DELETE",
+        "HOME",
+        "END",
+        "PAGEUP",
+        "PAGEDOWN",
+        "PAUSE",
+        "SCROLLLOCK",
+    ]
+    .contains(&value.as_str())
+    {
+        return true;
+    }
+    let number = if let Some(hex) = value.strip_prefix("0X") {
+        u16::from_str_radix(hex, 16).ok()
+    } else {
+        value.parse::<u16>().ok()
+    };
+    number.is_some_and(|n| n <= 255)
+}
+
 // ---------------------------------------------------------------- 模型
 
-/// 12 键设置。字段名与 `dlssg_sm86` 的键一一对应。
+/// 0.4.3 设置，旧偏好缺失字段使用默认值。字段名与 `dlssg_sm86` 的键一一对应。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
+    pub dlssg_mode: AccelerationMode,
+    pub xessfg_mode: AccelerationMode,
+    #[serde(default)] // Old saved profiles without RR retain Off.
+    pub ray_reconstruction: RayReconstructionMode,
+    pub sr_tiers: [SrTierMode; 6],
+    pub debug_hud: bool,
+    pub toggle_official_key: String,
+    pub marker_x: u16,
+    pub marker_y: u16,
+    pub marker_scale: u8,
+    pub frame_timing: bool,
     pub enabled: bool,
     pub engine: EngineKind,
     pub max_generated_frames: u8,
@@ -236,15 +325,25 @@ pub struct Settings {
 }
 
 impl Default for Settings {
-    /// 出厂值：与 0.4.2 发行配置一致（`3 / A / 1 / Off / 1`）。
+    /// 启动器默认：SR Auto-INT8、RR Mixed；组件上游默认仍为 Off。
     fn default() -> Self {
         Self {
+            dlssg_mode: AccelerationMode::Quality,
+            xessfg_mode: AccelerationMode::Quality,
+            ray_reconstruction: RayReconstructionMode::Mixed,
+            sr_tiers: [SrTierMode::Auto; 6],
+            debug_hud: false,
+            toggle_official_key: String::new(),
+            marker_x: 8,
+            marker_y: 8,
+            marker_scale: 3,
+            frame_timing: false,
             enabled: true,
             engine: EngineKind::Dlss,
             max_generated_frames: 3,
             preset: Preset::A,
             optimized: 1,
-            super_resolution: SuperResolutionMode::Off,
+            super_resolution: SuperResolutionMode::AutoInt8,
             level: 1,
             directory: "dlssg_sm86\\logs".to_owned(),
             flow_resolution: FlowResolution::Middle,
@@ -259,6 +358,41 @@ impl Default for Settings {
 impl Settings {
     /// 逐项校验。界面在写入前调用；范围与联动规则都在这里。
     pub fn validate(&self) -> Result<()> {
+        if !(1..=8).contains(&self.marker_scale) {
+            return Err(Error::invalid("MarkerScale 必须在 1–8 之间"));
+        }
+        if !valid_toggle_key(&self.toggle_official_key) {
+            return Err(Error::invalid(
+                "ToggleOfficialKey 无效，请使用 F1..F24、Insert 等按键、字母数字或 0..255 VK 码",
+            ));
+        }
+        let mut modes = self
+            .sr_tiers
+            .iter()
+            .enumerate()
+            .map(|(i, tier)| {
+                if *tier == SrTierMode::Auto {
+                    match self.super_resolution {
+                        SuperResolutionMode::AutoPerf if i == 3 => "M-PERF",
+                        SuperResolutionMode::AutoPerf if i == 4 => "L-PERF",
+                        SuperResolutionMode::AutoInt8 if i == 3 => "M-INT8",
+                        SuperResolutionMode::AutoInt8 if i == 4 => "L-INT8",
+                        SuperResolutionMode::AutoPerf | SuperResolutionMode::AutoInt8 => "Native",
+                        mode => mode.as_str(),
+                    }
+                } else {
+                    tier.as_str()
+                }
+            })
+            .peekable();
+        let (mut int8, mut perf) = (false, false);
+        for mode in modes.by_ref() {
+            int8 |= mode.ends_with("-INT8");
+            perf |= mode.ends_with("-PERF");
+        }
+        if int8 && perf {
+            return Err(Error::invalid("同一会话不能混用 SR INT8 与 PERF 档位"));
+        }
         let max = match self.engine {
             EngineKind::Dlss => 5,
             EngineKind::XeSs => 3,
@@ -311,13 +445,44 @@ impl Settings {
 
     /// 超分是否启用（资源断言用）。
     pub fn requires_super_resolution_resources(&self) -> bool {
-        self.super_resolution.requires_super_resolution_resources()
+        if let Some(custom) = &self.custom_ini {
+            return Self::from_effective_ini(custom)
+                .map(|s| s.requires_super_resolution_resources())
+                .unwrap_or(true);
+        }
+        self.sr_tiers.iter().any(|tier| {
+            !matches!(
+                tier,
+                SrTierMode::Auto | SrTierMode::Native | SrTierMode::Off
+            )
+        }) || (self.sr_tiers.contains(&SrTierMode::Auto) && !self.super_resolution.is_off())
+    }
+
+    pub fn requires_ray_reconstruction_resources(&self) -> bool {
+        if let Some(custom) = &self.custom_ini {
+            return Self::from_effective_ini(custom)
+                .map(|s| s.requires_ray_reconstruction_resources())
+                .unwrap_or(true);
+        }
+        self.ray_reconstruction != RayReconstructionMode::Off
+    }
+
+    pub fn from_effective_ini(text: &str) -> Result<Self> {
+        // Missing keys in custom INI follow component defaults, not UI defaults.
+        let mut settings = Self {
+            super_resolution: SuperResolutionMode::Off,
+            ray_reconstruction: RayReconstructionMode::Off,
+            ..Self::default()
+        };
+        settings.apply_ini(text)?;
+        settings.validate()?;
+        Ok(settings)
     }
 
     /// 生成运行时配置文本：CRLF、UTF-8（无 BOM）、同样设置逐字节相同。
     ///
-    /// 结构：两行注释头 → 六个分区 → 末尾身份标记行。
-    /// `Runtime.Mode != Bundled` 时多写一行 `Path=`（模型有 12 键，文件行数 11 或 12）。
+    /// 结构：两行注释头 → 各功能分区 → 末尾身份标记行。
+    /// `Runtime.Mode != Bundled` 时写入对应 `Path=`。
     pub fn render(&self, identity: &str) -> Result<String> {
         if let Some(custom) = &self.custom_ini {
             return Ok(render_custom(custom, identity));
@@ -335,14 +500,25 @@ impl Settings {
             self.max_generated_frames
         ));
         text.push_str("\r\n[DLSSG]\r\n");
+        text.push_str(&format!("Mode={}\r\n", self.dlssg_mode.as_str()));
         text.push_str(&format!("Preset={}\r\n", self.preset.as_str()));
         text.push_str(&format!("Optimized={}\r\n", self.optimized));
         text.push_str("\r\n[SuperResolution]\r\n");
         text.push_str(&format!("Mode={}\r\n", self.super_resolution.as_str()));
+        for (key, mode) in SR_TIER_KEYS.iter().zip(self.sr_tiers) {
+            text.push_str(&format!("{key}={}\r\n", mode.as_str()));
+        }
+        text.push_str(&format!(
+            "\r\n[RayReconstruction]\r\nMode={}\r\n",
+            self.ray_reconstruction.as_str()
+        ));
+        text.push_str(&format!("\r\n[Debug]\r\nDebugHud={}\r\nToggleOfficialKey={}\r\nMarkerX={}\r\nMarkerY={}\r\nMarkerScale={}\r\n", u8::from(self.debug_hud), if self.toggle_official_key.trim().is_empty() { "0" } else { self.toggle_official_key.trim() }, self.marker_x, self.marker_y, self.marker_scale));
         text.push_str("\r\n[Logging]\r\n");
+        text.push_str(&format!("FrameTiming={}\r\n", u8::from(self.frame_timing)));
         text.push_str(&format!("Level={}\r\n", self.level));
         text.push_str(&format!("Directory={}\r\n", self.directory));
         text.push_str("\r\n[XeSSFG]\r\n");
+        text.push_str(&format!("Mode={}\r\n", self.xessfg_mode.as_str()));
         text.push_str(&format!(
             "FlowResolution={}\r\n",
             self.flow_resolution.as_str()
@@ -429,6 +605,44 @@ impl Settings {
         for section in &document.sections {
             for entry in &section.entries {
                 let applied = match (section.label.as_str(), entry.key.as_str()) {
+                    ("DLSSG", "Mode") => {
+                        AccelerationMode::parse(&entry.value).map(|v| self.dlssg_mode = v)
+                    }
+                    ("XeSSFG", "Mode") => {
+                        AccelerationMode::parse(&entry.value).map(|v| self.xessfg_mode = v)
+                    }
+                    ("RayReconstruction", "Mode") => RayReconstructionMode::parse(&entry.value)
+                        .map(|v| self.ray_reconstruction = v),
+                    ("SuperResolution", key) if SR_TIER_KEYS.contains(&key) => {
+                        SrTierMode::parse(&entry.value).map(|v| {
+                            self.sr_tiers[SR_TIER_KEYS.iter().position(|k| *k == key).unwrap()] = v
+                        })
+                    }
+                    ("Debug", "DebugHud") => parse_flag(&entry.value).map(|v| self.debug_hud = v),
+                    ("Debug", "ToggleOfficialKey") => {
+                        self.toggle_official_key = if entry.value.trim() == "0" {
+                            String::new()
+                        } else {
+                            entry.value.clone()
+                        };
+                        Ok(())
+                    }
+                    ("Debug", "MarkerX") => entry
+                        .value
+                        .parse::<u16>()
+                        .map(|v| self.marker_x = v)
+                        .map_err(|_| Error::invalid("MarkerX 必须在 0..65535")),
+                    ("Debug", "MarkerY") => entry
+                        .value
+                        .parse::<u16>()
+                        .map(|v| self.marker_y = v)
+                        .map_err(|_| Error::invalid("MarkerY 必须在 0..65535")),
+                    ("Debug", "MarkerScale") => {
+                        parse_u8(&entry.value, "MarkerScale").map(|v| self.marker_scale = v)
+                    }
+                    ("Logging", "FrameTiming") => {
+                        parse_flag(&entry.value).map(|v| self.frame_timing = v)
+                    }
                     ("General", "Enabled") => parse_flag(&entry.value).map(|value| {
                         self.enabled = value;
                     }),
@@ -482,7 +696,7 @@ impl Settings {
         }
         if custom_sections > 0 {
             report.hints.push(format!(
-                "{custom_sections} 个键不属于 12 键模型，已保留在原文中。"
+                "{custom_sections} 个键不属于结构化模型，已保留在原文中。"
             ));
         }
         Ok(report)
@@ -625,7 +839,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_match_the_0_4_2_release_configuration() {
+    fn defaults_use_precision_sr_and_rr() {
         let settings = Settings::default();
         assert!(settings.enabled);
         assert_eq!(settings.engine, EngineKind::Dlss);
@@ -633,7 +847,8 @@ mod tests {
         assert_eq!(settings.preset, Preset::A);
         assert_eq!(settings.optimized, 1);
         assert_eq!(settings.level, 1);
-        assert_eq!(settings.super_resolution, SuperResolutionMode::Off);
+        assert_eq!(settings.super_resolution, SuperResolutionMode::AutoInt8);
+        assert_eq!(settings.ray_reconstruction, RayReconstructionMode::Mixed);
         assert_eq!(settings.runtime_mode, RuntimeMode::Bundled);
         assert!(settings.runtime_path.is_none());
         assert!(settings.custom_ini.is_none());
@@ -751,7 +966,7 @@ mod tests {
 
     #[test]
     fn super_resolution_flag_drives_resource_requirements() {
-        assert!(!Settings::default().requires_super_resolution_resources());
+        assert!(Settings::default().requires_super_resolution_resources());
         let supersampled = Settings {
             super_resolution: SuperResolutionMode::LInt8,
             ..Settings::default()

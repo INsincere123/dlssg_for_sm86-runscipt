@@ -1,0 +1,28 @@
+{
+  "version": "0.4.3",
+  "source": "https://github.com/sdli1995/dlssg_for_sm86/releases/tag/0.4.3",
+  "url": "https://github.com/sdli1995/dlssg_for_sm86/releases/download/0.4.3/dlssg-release-0.4.3-x64.zip",
+  "sha256": "abc7ea3813d95558d6d46f5618145d35e413d897f61409e507e5ea951c009560",
+  "files": [
+    {
+      "path": "dlssg_sm86/sr/nvngx_dlss.dll",
+      "bytes": 74187376,
+      "sha256": "858ccff96360c3098db9264cd6f13d04a027e09b6ce7ad5bbc297570e824b4f2"
+    },
+    {
+      "path": "dlssg_sm86/sr/sr_kernels.dll",
+      "bytes": 24449776,
+      "sha256": "eff57889e9f1a0a8a689c9d42f9d38c1ae6e978952eed04169d0c4da23ea6816"
+    },
+    {
+      "path": "dlssg_sm86/rr/nvngx_dlssd.dll",
+      "bytes": 79669360,
+      "sha256": "8be37e0da7a04852a84e45315f7d231ca59a3c3c71f6b4ea9680e883966b3cbf"
+    },
+    {
+      "path": "dlssg_sm86/rr/rr_kernels.dll",
+      "bytes": 7882480,
+      "sha256": "8e4695b6c80ebd3bf647c0fe8e5ecbef09fe660ca20e0e45a5d49b3a99088364"
+    }
+  ]
+}

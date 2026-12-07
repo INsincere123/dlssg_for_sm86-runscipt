@@ -17,13 +17,17 @@ pub mod gpu;
 pub mod ipc;
 pub mod registry;
 
+use std::cell::RefCell;
 use std::ffi::c_void;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use launcher_core::ops::{
     Clock, LinkInfo, LinkKind, MutexHandle, MutexOps, ProcessEntry, ProcessProbe, SymlinkOps,
 };
+use launcher_core::path::PathContext;
+use launcher_core::session::ExecutableTargets;
 use launcher_core::{Error, Result};
 
 type Handle = isize;
@@ -44,6 +48,7 @@ const SYMBOLIC_LINK_FLAG_DIRECTORY: u32 = 0x1;
 const SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE: u32 = 0x2;
 const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+const SYNCHRONIZE: u32 = 0x0010_0000;
 const WAIT_OBJECT_0: u32 = 0;
 const WAIT_ABANDONED: u32 = 0x80;
 const WAIT_TIMEOUT: u32 = 0x102;
@@ -577,36 +582,10 @@ pub struct WinProcessProbe;
 
 impl ProcessProbe for WinProcessProbe {
     fn list(&self) -> Result<Vec<ProcessEntry>> {
-        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-        if snapshot == INVALID_HANDLE_VALUE {
-            return Err(last_error());
-        }
-        let mut entries = Vec::new();
-        let mut raw: ProcessEntry32W = unsafe { std::mem::zeroed() };
-        raw.size = std::mem::size_of::<ProcessEntry32W>() as u32;
-        let mut ok = unsafe { Process32FirstW(snapshot, &mut raw) };
-        if ok == 0 {
-            let error = last_error();
-            unsafe { CloseHandle(snapshot) };
-            return Err(error);
-        }
-        while ok != 0 {
-            entries.push(ProcessEntry {
-                pid: raw.process_id,
-                name: process_name(&raw),
-                executable: executable_path(raw.process_id),
-                started_at: started_at(raw.process_id).ok(),
-            });
-            ok = unsafe { Process32NextW(snapshot, &mut raw) };
-        }
-        let code = last_error_code();
-        unsafe { CloseHandle(snapshot) };
-        if code != ERROR_NO_MORE_FILES {
-            return Err(Error::io_plain(std::io::Error::from_raw_os_error(
-                code as i32,
-            )));
-        }
-        Ok(entries)
+        Ok(process_snapshot()?
+            .into_iter()
+            .filter_map(|(pid, name)| snapshot_process(pid, name).map(|(entry, _)| entry))
+            .collect())
     }
 
     fn current(&self) -> Result<ProcessEntry> {
@@ -625,6 +604,112 @@ impl ProcessProbe for WinProcessProbe {
 
     fn started_at(&self, pid: u32) -> Result<SystemTime> {
         started_at(pid)
+    }
+}
+
+fn process_snapshot() -> Result<Vec<(u32, String)>> {
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(last_error());
+    }
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot as _) };
+    let handle = snapshot.as_raw_handle() as Handle;
+    let mut entries = Vec::new();
+    let mut raw: ProcessEntry32W = unsafe { std::mem::zeroed() };
+    raw.size = std::mem::size_of::<ProcessEntry32W>() as u32;
+    if unsafe { Process32FirstW(handle, &mut raw) } == 0 {
+        return Err(last_error());
+    }
+    loop {
+        entries.push((raw.process_id, process_name(&raw)));
+        if unsafe { Process32NextW(handle, &mut raw) } == 0 {
+            let error = std::io::Error::last_os_error();
+            return if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+                Ok(entries)
+            } else {
+                Err(Error::io_plain(error))
+            };
+        }
+    }
+}
+
+/// 会话内持有已核验目标的等待句柄。枚举只负责发现新实例。
+#[derive(Default)]
+pub struct WinProcessTracker {
+    targets: ExecutableTargets,
+    tracked: RefCell<Vec<(ProcessEntry, OwnedHandle)>>,
+}
+
+impl WinProcessTracker {
+    pub fn new(targets: ExecutableTargets) -> Self {
+        Self {
+            targets,
+            ..Self::default()
+        }
+    }
+
+    pub fn set_targets(&mut self, targets: ExecutableTargets) -> Result<()> {
+        if self.targets != targets {
+            let context = PathContext::current()?;
+            self.tracked.get_mut().retain(|(entry, _)| {
+                targets.has_name(&entry.name)
+                    && entry
+                        .executable
+                        .as_deref()
+                        .is_some_and(|path| targets.matches(&context, path).unwrap_or(false))
+            });
+            self.targets = targets;
+        }
+        Ok(())
+    }
+}
+
+impl ProcessProbe for WinProcessTracker {
+    fn list(&self) -> Result<Vec<ProcessEntry>> {
+        let mut tracked = self.tracked.borrow_mut();
+        let mut entries = Vec::new();
+        let mut index = 0;
+        while let Some((entry, handle)) = tracked.get(index) {
+            if process_has_exited(handle.as_raw_handle() as Handle)? {
+                tracked.swap_remove(index);
+            } else {
+                entries.push(entry.clone());
+                index += 1;
+            }
+        }
+
+        let context = PathContext::current()?;
+        for (pid, name) in process_snapshot()? {
+            if !self.targets.has_name(&name) || entries.iter().any(|entry| entry.pid == pid) {
+                continue;
+            }
+            let Some((entry, handle)) = snapshot_process(pid, name) else {
+                continue;
+            };
+            if let (Some(path), Some(handle)) = (entry.executable.as_deref(), handle) {
+                if self.targets.matches(&context, path)? {
+                    tracked.push((entry.clone(), handle));
+                }
+            }
+            entries.push(entry);
+        }
+        Ok(entries)
+    }
+
+    fn current(&self) -> Result<ProcessEntry> {
+        WinProcessProbe.current()
+    }
+
+    fn started_at(&self, pid: u32) -> Result<SystemTime> {
+        WinProcessProbe.started_at(pid)
+    }
+}
+
+fn process_has_exited(handle: Handle) -> Result<bool> {
+    match unsafe { WaitForSingleObject(handle, 0) } {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        _ => Err(last_error()),
     }
 }
 
@@ -657,6 +742,94 @@ fn process_name(entry: &ProcessEntry32W) -> String {
         .and_then(|stem| stem.to_str())
         .unwrap_or(&text)
         .to_owned()
+}
+
+fn snapshot_process(pid: u32, name: String) -> Option<(ProcessEntry, Option<OwnedHandle>)> {
+    let mut entry = ProcessEntry {
+        pid,
+        name,
+        executable: None,
+        started_at: None,
+    };
+    let mut handle =
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid) };
+    let can_wait = handle != 0;
+    if !can_wait {
+        if std::io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER) {
+            // PID 0 也返回此错误，它是系统空闲进程。
+            return (pid == 0).then_some((entry, None));
+        }
+        // 某些进程只允许查询。保留可读路径，无法读取时也保留条目供上层判断。
+        handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle == 0 {
+            return (std::io::Error::last_os_error().raw_os_error()
+                != Some(ERROR_INVALID_PARAMETER))
+            .then_some((entry, None));
+        }
+    }
+    entry.executable = executable_path_of(handle);
+    entry.started_at = started_at_of(handle).ok();
+    // 快照保留了枚举时的 PID。用查询元数据的同一份句柄确认它是否已退出。
+    let owned = unsafe { OwnedHandle::from_raw_handle(handle as _) };
+    if can_wait && process_has_exited(handle).unwrap_or(false) {
+        return None;
+    }
+    Some((entry, can_wait.then_some(owned)))
+}
+
+#[cfg(test)]
+#[test]
+fn stale_snapshot_entry_is_ignored_after_child_exits() {
+    let child = spawn_process(
+        Path::new(r"C:\Windows\System32\cmd.exe"),
+        &["/c".to_owned(), "exit".to_owned(), "259".to_owned()],
+        None,
+        true,
+    )
+    .unwrap();
+    // 259 也等于 STILL_ACTIVE，因此退出状态由句柄确认。
+    assert_eq!(child.wait(Duration::from_secs(5)), Some(259));
+    assert!(snapshot_process(child.pid, "cmd".to_owned()).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn tracker_keeps_a_verified_handle_until_exit_and_discovers_the_next_process() {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let executable = PathBuf::from(r"C:\Windows\System32\cmd.exe");
+    let tracker =
+        WinProcessTracker::new(ExecutableTargets::new(std::slice::from_ref(&executable)).unwrap());
+    let start = || {
+        Command::new(&executable)
+            .args(["/d", "/c", "set /p input= & exit 259"])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let mut child = start();
+    let pid = child.id();
+    let tracked_handle = |pid| {
+        tracker
+            .tracked
+            .borrow()
+            .iter()
+            .find_map(|(entry, handle)| (entry.pid == pid).then(|| handle.as_raw_handle()))
+    };
+    tracker.list().unwrap();
+    let handle = tracked_handle(pid).expect("完整路径核验后持有等待句柄");
+    tracker.list().unwrap();
+    assert_eq!(tracked_handle(pid), Some(handle));
+    assert_eq!(child.wait().unwrap().code(), Some(259));
+    let mut restarted = start();
+    let entries = tracker.list().unwrap();
+    assert!(!entries.iter().any(|entry| entry.pid == pid));
+    assert!(tracked_handle(pid).is_none());
+    assert!(tracked_handle(restarted.id()).is_some());
+    assert_eq!(restarted.wait().unwrap().code(), Some(259));
 }
 
 pub(crate) fn executable_path(pid: u32) -> Option<PathBuf> {
@@ -696,7 +869,6 @@ pub fn terminate_verified(
     wait: std::time::Duration,
 ) -> Result<()> {
     const PROCESS_TERMINATE: u32 = 0x0001;
-    const SYNCHRONIZE: u32 = 0x0010_0000;
     if pid == std::process::id() {
         return Err(Error::invalid("不能结束当前恢复进程。"));
     }
@@ -715,11 +887,18 @@ pub fn terminate_verified(
         return Err(Error::io_plain(error));
     }
     let result = (|| {
-        if unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0 {
+        if process_has_exited(handle)? {
             return Ok(());
         }
-        let executable = executable_path_of(handle)
-            .ok_or_else(|| Error::unavailable(format!("无法在结束前核验进程 PID {pid}")))?;
+        let Some(executable) = executable_path_of(handle) else {
+            return if process_has_exited(handle)? {
+                Ok(())
+            } else {
+                Err(Error::unavailable(format!(
+                    "无法在结束前核验进程 PID {pid}"
+                )))
+            };
+        };
         if !targets.matches(&launcher_core::path::PathContext::current()?, &executable)? {
             return Err(Error::invalid(format!(
                 "PID {pid} 的路径已变化：{}",
@@ -727,7 +906,12 @@ pub fn terminate_verified(
             )));
         }
         if unsafe { TerminateProcess(handle, 1) } == 0 {
-            return Err(last_error());
+            let error = last_error();
+            return if process_has_exited(handle)? {
+                Ok(())
+            } else {
+                Err(error)
+            };
         }
         if unsafe { WaitForSingleObject(handle, wait.as_millis().min(30_000) as u32) }
             != WAIT_OBJECT_0
@@ -745,12 +929,17 @@ fn started_at(pid: u32) -> Result<SystemTime> {
     if handle == 0 {
         return Err(last_error());
     }
+    let result = started_at_of(handle);
+    unsafe { CloseHandle(handle) };
+    result
+}
+
+fn started_at_of(handle: Handle) -> Result<SystemTime> {
     let mut creation: FileTime = unsafe { std::mem::zeroed() };
     let mut exit: FileTime = unsafe { std::mem::zeroed() };
     let mut kernel: FileTime = unsafe { std::mem::zeroed() };
     let mut user: FileTime = unsafe { std::mem::zeroed() };
     let ok = unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
-    unsafe { CloseHandle(handle) };
     if ok == 0 {
         return Err(last_error());
     }

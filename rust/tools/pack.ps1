@@ -1,42 +1,11 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-    打包全量版、轻量版或超分补丁。
-
+    打包唯一全量版（组件 0.4.3），exe 在根，六组 DLL 与 INI 在 bin\。
 .DESCRIPTION
-    正式包布局（exe 在根，DLL 与 INI 进 bin\）：
-        DlssgLauncher.exe
-        bin\dlssg_sm86.ini
-        bin\version.dll
-        bin\alternatives\*.dll
-        bin\dlssg_sm86\{runtime,backend,kernels,xefg}\*.dll
-        bin\dlssg_sm86\sr\*.dll            ← 轻量版没有这两个
-        配置\虚幻通用分类\UE{4,5}\{01..05}\Engine.ini
-        配置\鸣潮\Engine.ini
-        配置\异环\Engine.ini
-        README.txt
-        package-manifest.json
-
-    轻量版排除 sr 两个文件（约 172 MB）。全量版和超分补丁使用启动器共用的
-    超分清单核验必需文件，临时产物通过校验后再发布。
-
-.PARAMETER Mode
-    full（默认）、light 或 sr（超分补丁）。
-
-.PARAMETER Output
-    输出目录，默认 <仓库>\rust\dist。实际包目录是 <Output>\DlssgLauncher-<版本>-<模式>。
-
-.PARAMETER Compress
-    none（默认，只出目录）/ zip（deflate，逐文件校验）/ max（极限压缩）。
-    max 走 Bandizip 的 7z + LZMA2 等级 9，与旧脚本 `Export-PortableLauncher.ps1 -b`
-    使用相同的压缩设置，压缩后运行完整性检查。找不到 Bandizip 时依次改用
-    7z.exe、tar + xz。全量版和超分补丁还会从归档提取两个 DLL 核对 SHA256。
-
-.PARAMETER Zip
-    老参数，等价于 -Compress zip（保留兼容）。
-
-.PARAMETER Force
-    校验通过后替换已有目标目录。
+    默认或 -Mode full；light/sr 已停用。包含 SR/RR，必需清单与运行时共用。
+    -Compress none|zip|max；-Zip 兼容旧调用。临时构建和校验通过后才替换成品。
+    max 优先 Bandizip，其次 7-Zip，最后 tar+xz；保留归档校验。
 #>
 [CmdletBinding()]
 param(
@@ -49,9 +18,12 @@ param(
     [switch]$Zip,
     [switch]$Force
 )
+if ($Mode -ne 'full') { throw '轻量版和超分补丁已停用，请省略 -Mode 或使用 -Mode full。' }
 if ($Zip -and $Compress -eq 'none') { $Compress = 'zip' }
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'ResourcePayload.ps1')
+$resourceLock = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../resources/0.4.3.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 $repoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $rustRoot = Join-Path $repoRoot 'rust'
 $exe = Join-Path $rustRoot 'target\release\DlssgLauncher.exe'
@@ -76,16 +48,19 @@ function Copy-Tree([string]$from, [string]$to, [string]$filter) {
 }
 
 $srList = Join-Path $rustRoot 'crates\launcher-core\src\resources\super-resolution-required.txt'
+$rrList = Join-Path $rustRoot 'crates\launcher-core\src\resources\ray-reconstruction-required.txt'
 $srRequired = @(Get-Content -LiteralPath $srList -Encoding UTF8 | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-if ($srRequired.Count -eq 0) { Fail "超分资源清单为空：$srList" }
-$requiresSr = $Mode -ne 'light'
+$srRequired += @(Get-Content -LiteralPath $rrList -Encoding UTF8 | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+if ($srRequired.Count -ne 4) { Fail "SR/RR 资源清单为空：$srList" }
+$requiresSr = $true
 
 function Assert-SrFiles([string]$root, [string]$description) {
+    Assert-PayloadFiles $root $resourceLock.files
     $missing = @(foreach ($relative in $srRequired) {
         $path = Join-Path $root $relative
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { $path }
     })
-    if ($missing.Count -gt 0) { Fail "$description 缺少超分资源：$($missing -join '、')" }
+    if ($missing.Count -gt 0) { Fail "$description 缺少SR/RR 资源：$($missing -join '、')" }
 }
 
 function Copy-SrFiles([string]$bin) {
@@ -122,9 +97,9 @@ if (-not $version) {
 }
 if (-not $version) { Fail '读不到版本号' }
 $Output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
-$display = 'v' + ($version -replace '\.0$', '')
+$display = 'v' + $version
 
-if ($Mode -eq 'sr') { $name = "DlssgLauncher-$display-sr-patch" } else { $name = "DlssgLauncher-$display-$Mode" }
+$name = "DlssgLauncher-$display"
 
 function Assert-OutputChild([string]$path, [string]$parent) {
     $fullPath = [IO.Path]::GetFullPath($path)
@@ -149,31 +124,6 @@ Assert-OutputChild $packageRoot $workRoot
 [IO.Directory]::CreateDirectory($packageRoot) | Out-Null
 try {
 
-if ($Mode -eq 'sr') {
-    Copy-SrFiles (Join-Path $packageRoot 'bin')
-    $baseName = "DlssgLauncher-$display-light"
-    $srFileList = ($srRequired | ForEach-Object { '  bin\' + $_.Replace('/', '\') }) -join [Environment]::NewLine
-    $patchReadme = @"
-超分补丁（DLSSG 启动器 $display）
-
-这是给「轻量版」补超分内核用的补丁，两个文件合计约 172 MB：
-$srFileList
-
-怎么用
-  1. 先解压 DlssgLauncher-$display-light。
-  2. 把本补丁里的 bin\ 目录覆盖到启动器根目录（与 DlssgLauncher.exe 同级）。
-  3. 重新打开启动器，「帧生成」里的 SuperResolution.Mode 就能选 M/L 档了。
-  补完之后的目录与「全量版」等价（同样 27 个文件）。
-
-校验
-  package-manifest.json 里有两个文件的 SHA256；补丁包内容与全量版的 sr 完全一致。
-"@
-    $patchReadmePath = Join-Path $packageRoot 'README-超分补丁.txt'
-    [System.IO.File]::WriteAllText($patchReadmePath, ($patchReadme -replace "`r`n", "`n" -replace "`n", "`r`n"), (New-Object System.Text.UTF8Encoding($true)))
-    Write-Host "超分补丁：按必需清单复制文件（合并目标 $baseName）" -ForegroundColor Cyan
-}
-else {
-
 # 1) exe 在根
 Copy-Item -LiteralPath $exe -Destination (Join-Path $packageRoot 'DlssgLauncher.exe') -Force
 
@@ -189,12 +139,7 @@ Copy-Tree (Join-Path $repoRoot 'alternatives') (Join-Path $bin 'alternatives') '
 foreach ($directory in 'runtime', 'backend', 'kernels', 'xefg') {
     Copy-Tree (Join-Path $repoRoot "dlssg_sm86\$directory") (Join-Path $bin "dlssg_sm86\$directory") '*.dll'
 }
-if ($Mode -eq 'full') {
-    Copy-SrFiles $bin
-}
-else {
-    Write-Host '轻量版：跳过 dlssg_sm86\sr（超分内核约 172 MB）' -ForegroundColor Yellow
-}
+Copy-SrFiles $bin
 
 # 3) 配置负载（只带 12 个档位 INI 与两款游戏正式源）
 $configSource = Join-Path $repoRoot '启动脚本\配置'
@@ -228,13 +173,9 @@ DLSSG 启动器 $display（$Mode）
   logs\     运行日志与结果报告（超过 7 天的 .log 会自动清理）
   .state\   部署记录（游戏在跑时会存在，恢复完成后自动删除）
 
-这一份是$([string]::Format('{0}', $(if ($Mode -eq 'light') { '轻量版' } else { '全量版' })))
-$(if ($Mode -eq 'light') { @"
-  不含超分内核（bin\dlssg_sm86\sr）。帧生成的其它功能都可用，
-  SuperResolution.Mode 只能用 Off；要用超分请换全量版。
-"@ } else { @"
-  含超分内核，SuperResolution.Mode 可选 M/L 档。
-"@ })
+统一全量版：包含 SR 超分与 RR 光线重建资源，组件版本 0.4.3。
+  新建配置 SR 默认 Auto-INT8、RR 默认 Mixed；已有配置保留原值，RR 需要游戏本身开启光线重建。
+  修改组件配置后需重启游戏。高级设置可开启 HUD 与官方 FP16 对比热键。
 
 系统要求
   Windows 10/11 x64；需要 Microsoft Visual C++ 2015-2022 运行库（多数机器已有）。
@@ -245,7 +186,7 @@ $(if ($Mode -eq 'light') { @"
 $readmePath = Join-Path $packageRoot 'README.txt'
 [System.IO.File]::WriteAllText($readmePath, ($readme -replace "`r`n", "`n" -replace "`n", "`r`n"), (New-Object System.Text.UTF8Encoding($true)))
 
-} # else：完整包（full / light）
+
 
 $packageBin = Join-Path $packageRoot 'bin'
 if ($requiresSr) { Assert-SrFiles $packageBin '包目录' }
@@ -265,7 +206,7 @@ if ($requiresSr) {
     foreach ($relative in $srRequired) {
         $entry = 'bin\' + $relative.Replace('/', '\')
         $listed = @($rows | Where-Object { $_.path -eq $entry })
-        if ($listed.Count -ne 1) { Fail "打包清单缺少或重复列出超分资源：$entry" }
+        if ($listed.Count -ne 1) { Fail "打包清单缺少或重复列出SR/RR 资源：$entry" }
         $srEntries[$entry] = $listed[0].sha256
     }
 }
@@ -273,8 +214,9 @@ $manifest = [pscustomobject]@{
     package = $name
     version = $version
     mode    = $Mode
-    layout  = if ($Mode -eq 'sr') { 'patch over a light package: bin/ only' } else { 'exe at root, payload under bin/' }
-    appliesTo = if ($Mode -eq 'sr') { "DlssgLauncher-$display-light" } else { $null }
+    layout  = 'exe at root, payload under bin/'
+    componentVersion = '0.4.3'
+    appliesTo = $null
     created = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK')
     totals  = [pscustomobject]@{ files = $rows.Count; bytes = $total }
     files   = $rows
@@ -293,7 +235,7 @@ function Test-ZipEntries([string]$archivePath) {
         $expected[$key] = $file
     }
     foreach ($entry in $srEntries.Keys) {
-        if (-not $expected.ContainsKey($entry.Replace('\', '/'))) { Fail "压缩包缺少超分条目：$entry" }
+        if (-not $expected.ContainsKey($entry.Replace('\', '/'))) { Fail "压缩包缺少SR/RR 条目：$entry" }
     }
     $reader = [System.IO.Compression.ZipFile]::OpenRead($archivePath)
     try {
@@ -312,7 +254,7 @@ function Test-ZipEntries([string]$archivePath) {
             finally { $stream.Dispose() }
             $srEntry = $key.Replace('/', '\')
             if ($srEntries.ContainsKey($srEntry)) {
-                if ($digest -ne $srEntries[$srEntry]) { Fail "压缩包超分条目 SHA256 不符：$key" }
+                if ($digest -ne $srEntries[$srEntry]) { Fail "压缩包SR/RR 条目 SHA256 不符：$key" }
             }
             else {
                 $onDisk = (Get-FileHash -LiteralPath $expected[$key].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -359,7 +301,7 @@ if ($Compress -ne 'none') {
             if ($requiresSr) {
                 $windowsMembers = @($archiveMembers | ForEach-Object { $_.Replace('/', '\') })
                 & $bandizip x -y "-o:$verifyRoot" $staging @windowsMembers | Out-Null
-                if ($LASTEXITCODE -ne 0) { Fail "Bandizip 无法提取必需超分条目，退出代码：$LASTEXITCODE" }
+                if ($LASTEXITCODE -ne 0) { Fail "Bandizip 无法提取必需SR/RR 条目，退出代码：$LASTEXITCODE" }
             }
         }
         finally { Pop-Location }
@@ -378,7 +320,7 @@ if ($Compress -ne 'none') {
             if ($requiresSr) {
                 $windowsMembers = @($archiveMembers | ForEach-Object { $_.Replace('/', '\') })
                 & $sevenZip x -y "-o$verifyRoot" $staging @windowsMembers | Out-Null
-                if ($LASTEXITCODE -ne 0) { Fail "7-Zip 无法提取必需超分条目，退出代码：$LASTEXITCODE" }
+                if ($LASTEXITCODE -ne 0) { Fail "7-Zip 无法提取必需SR/RR 条目，退出代码：$LASTEXITCODE" }
             }
         }
         finally { Pop-Location }
@@ -394,7 +336,7 @@ if ($Compress -ne 'none') {
         if ($LASTEXITCODE -ne 0) { Fail "tar 完整性检查失败，退出代码：$LASTEXITCODE" }
         if ($requiresSr) {
             & tar -x -f $staging -C $verifyRoot @archiveMembers
-            if ($LASTEXITCODE -ne 0) { Fail "tar 无法提取必需超分条目，退出代码：$LASTEXITCODE" }
+            if ($LASTEXITCODE -ne 0) { Fail "tar 无法提取必需SR/RR 条目，退出代码：$LASTEXITCODE" }
         }
         $finalPath = Join-Path $Output ($name + '.tar.xz')
         $tool = 'tar + xz，条目清单已校验'
@@ -405,7 +347,7 @@ if ($Compress -ne 'none') {
         Assert-SrFiles (Join-Path $checkedPackage 'bin') '压缩包'
         foreach ($entry in $srEntries.Keys) {
             $hash = (Get-FileHash -LiteralPath (Join-Path $checkedPackage $entry) -Algorithm SHA256).Hash
-            if ($hash -ne $srEntries[$entry]) { Fail "压缩包超分条目 SHA256 不符：$entry" }
+            if ($hash -ne $srEntries[$entry]) { Fail "压缩包SR/RR 条目 SHA256 不符：$entry" }
         }
     }
     Assert-OutputChild $finalPath $Output

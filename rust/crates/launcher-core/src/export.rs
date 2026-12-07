@@ -9,7 +9,7 @@
 //!
 //! 相对路径统一用 `/`，`SHA256` 大写十六进制（与 `Get-FileHash` 一致）。
 //!
-//! 新程序把包拆成两份（PARITY 12.4）：`dlssg_sm86/sr/**` 属于 **sr 配件包**，其余属于**基础包**。
+//! 0.4.3 统一全量包：新条目的 Package 均为 base；保留历史 sr 条目的读取兼容。
 //! 因此每个条目多一个 `Package` 字段（`base` / `sr`），旧工具读到的其余字段不变（记为 D-10）。
 
 use std::path::{Path, PathBuf};
@@ -95,14 +95,10 @@ pub fn is_excluded(relative: &str) -> bool {
         || normalized.ends_with(".tmp.previous")
 }
 
-/// `dlssg_sm86/sr/**` 归配件包，其余归基础包。
+/// 新清单统一归基础包；历史 Sr 枚举仍可反序列化。
 pub fn classify(relative: &str) -> Package {
-    let normalized = relative.replace('\\', "/").to_ascii_lowercase();
-    if normalized.starts_with("dlssg_sm86/sr/") {
-        Package::Sr
-    } else {
-        Package::Base
-    }
+    let _ = relative;
+    Package::Base
 }
 
 impl PackageManifest {
@@ -364,8 +360,8 @@ mod tests {
 
     #[test]
     fn classification_splits_the_sr_accessory() {
-        assert_eq!(classify("dlssg_sm86/sr/sr_kernels.dll"), Package::Sr);
-        assert_eq!(classify("dlssg_sm86\\SR\\nvngx_dlss.dll"), Package::Sr);
+        assert_eq!(classify("dlssg_sm86/sr/sr_kernels.dll"), Package::Base);
+        assert_eq!(classify("dlssg_sm86\\SR\\nvngx_dlss.dll"), Package::Base);
         assert_eq!(
             classify("dlssg_sm86/runtime/nvngx_dlssg.dll"),
             Package::Base
@@ -407,9 +403,9 @@ mod tests {
         assert_eq!(manifest.files[0].path, "dlssg_sm86/runtime/a.dll");
         assert_eq!(manifest.files[0].length, 3);
         assert_eq!(manifest.files[0].sha256, crate::path::sha256_upper(b"abc"));
-        assert_eq!(manifest.files[1].package, Package::Sr);
-        assert_eq!(manifest.package_bytes(Package::Sr), 5);
-        assert_eq!(manifest.package_bytes(Package::Base), 3);
+        assert_eq!(manifest.files[1].package, Package::Base);
+        assert_eq!(manifest.package_bytes(Package::Sr), 0);
+        assert_eq!(manifest.package_bytes(Package::Base), 8);
     }
 
     #[test]
@@ -566,7 +562,13 @@ mod verify_tests {
 
     #[test]
     fn package_scoped_verification_ignores_the_other_package() {
-        let (tree, manifest) = sample("package");
+        let (tree, mut manifest) = sample("package");
+        // Historical manifests can still classify SR separately.
+        for entry in &mut manifest.files {
+            if entry.path.contains("/sr/") {
+                entry.package = Package::Sr;
+            }
+        }
         write(&tree.0, "dlssg_sm86/runtime/a.dll", b"changed");
         let base = verify_package(&tree.0, &manifest, Some(Package::Base)).expect("基础包");
         assert_eq!(base.checked, 1);

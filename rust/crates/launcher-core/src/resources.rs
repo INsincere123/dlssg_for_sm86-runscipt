@@ -2,7 +2,7 @@
 //!
 //! 对应现有实现 `LauncherResources.ps1:64-165` 与 `Run-*.ps1` 里的 `Assert-LinkOrAbsent`：
 //! - 6 个代理名严格映射到 `1..6`，只有 `version.dll` 在资源根，其余在 `alternatives\`
-//! - 5 个资源目录链接：`<渲染目录>\dlssg_sm86\{runtime,backend,kernels,xefg,sr}`
+//! - 6 个资源目录链接：`<渲染目录>\dlssg_sm86\{runtime,backend,kernels,xefg,sr,rr}`
 //! - 断言分层（PARITY N-5）：核心 5 项永远要求；`sr` 两项只在超分未关闭时要求
 //! - 其他代理名位置出现**指向本项目的旧链接**要停下（先恢复）；普通文件属第三方，记录后共存
 //! - `_storage_\<proxy>` 只有哈希与项目代理一致时才认领
@@ -27,10 +27,10 @@ pub const PROXY_NAMES: [&str; 6] = [
 ];
 
 /// 资源目录顺序与 `LauncherResources.ps1:77` 一致。
-pub const RESOURCE_DIRS: [&str; 5] = ["runtime", "backend", "kernels", "xefg", "sr"];
+pub const RESOURCE_DIRS: [&str; 6] = ["runtime", "backend", "kernels", "xefg", "sr", "rr"];
 
-/// 可以整目录缺席的负载（轻量版不含超分内核）。
-pub const OPTIONAL_DIRS: [&str; 1] = ["sr"];
+/// 可缺席的负载：兼容旧布局；启用功能时由相应必需文件清单预检。
+pub const OPTIONAL_DIRS: [&str; 2] = ["sr", "rr"];
 
 /// 永远要求的资源（相对启动器根）。
 pub const CORE_REQUIRED: [&str; 5] = [
@@ -53,6 +53,20 @@ pub fn missing_super_resolution_files(resource_root: &Path) -> Vec<PathBuf> {
     super_resolution_required()
         .map(|relative| resource_root.join(relative))
         .filter(|path| !path.is_file())
+        .collect()
+}
+
+/// RR required resources shared by UI, engine and packaging.
+pub fn ray_reconstruction_required() -> impl Iterator<Item = &'static str> {
+    include_str!("resources/ray-reconstruction-required.txt")
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+pub fn missing_ray_reconstruction_files(root: &Path) -> Vec<PathBuf> {
+    ray_reconstruction_required()
+        .map(|p| root.join(p))
+        .filter(|p| !p.is_file())
         .collect()
 }
 
@@ -159,10 +173,9 @@ impl<'a> Deployment<'a> {
         self.render_dir.join("_storage_").join(self.proxy.name())
     }
 
-    /// 资源目录链接：4 个核心目录 + 存在时的 `sr`。
+    /// 资源目录链接：4 个核心目录 + 存在时的 `sr` / `rr`。
     ///
-    /// `sr` 是**轻量版**唯一省略的东西（两个内核共 172 MB）。它在负载里不存在时就不下发，
-    /// 免得往游戏目录建一条悬空链接；只要超分没开，缺它不影响任何功能。
+    /// SR/RR 在源目录不存在时不部署，避免悬空链接；关闭的功能不要求对应资源。
     pub fn resource_specs(&self) -> Vec<LinkSpec> {
         RESOURCE_DIRS
             .iter()
@@ -319,7 +332,7 @@ pub struct InstallOutcome {
     pub directory_created: Option<PathBuf>,
 }
 
-/// 部署 5 个资源目录链接，把每一步写进记录。
+/// 部署 6 个资源目录链接，把每一步写进记录。
 ///
 /// 对应 `Install-DlssgResources`（`LauncherResources.ps1:124-144`）：
 /// 已存在的正确链接按"复用"登记，不重复创建；资源根不存在时先建目录并记为 `directory`。
@@ -519,7 +532,7 @@ fn project_prefix(project_root: &Path) -> Result<String> {
 /// 恢复收尾检查：本启动器部署的东西不能留在游戏目录里（日志除外）。
 ///
 /// 对应 `Assert-DeploymentResourcesRemoved`（`DeploymentJournal.ps1:369-379`）：
-/// - 6 条链接（代理 + 5 个资源目录）都不能存在
+/// - 7 条链接（代理 + 6 个资源目录）都不能存在
 /// - 非 DLSSG 模式下 `Engine.ini` 的运行时副本与备份也不能存在
 /// - `_storage_\<proxy>` 若仍在，哈希不能再等于项目代理（等于就说明是我们的残留）
 ///

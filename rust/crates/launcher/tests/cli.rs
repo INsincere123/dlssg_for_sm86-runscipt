@@ -515,30 +515,22 @@ fn launch_wait_and_restore_a_fake_game() {
         .unwrap_or_else(|error| error.into_inner());
     wait_for_free_session();
     let (root, preferences) = engine_fixture("launch");
-    // 用自身扮演游戏进程：check 的 --sleep-ms 让它活 1200ms 再退出。
-    let self_exe = binary();
+    // 让假游戏跨过直启交接窗口，覆盖真正的直启和首次退出恢复。
     let fake_render = root.join("game/Project/Binaries/Win64/Game-Win64-Shipping.exe");
-    std::fs::copy(&self_exe, &fake_render).expect("复制自身作为假游戏");
-    // 偏好里给它 1.2 秒的存活时间 + 让会话按"首次退出"判定
+    std::fs::copy(binary(), &fake_render).expect("复制自身作为假游戏");
     let preferences_text = std::fs::read_to_string(&preferences).expect("偏好");
     let preferences_text = preferences_text.replace(
         "\"id\":\"fixture\"",
-        "\"id\":\"nte\",\"launch_arguments\":[\"--engine\",\"check\",\"--sleep-ms\",\"1200\"]",
+        "\"id\":\"fixture\",\"session_policy\":\"first-exit\",\"launch_arguments\":[\"--engine\",\"check\",\"--sleep-ms\",\"5000\"]",
     );
     std::fs::write(&preferences, preferences_text).expect("改偏好");
-    std::fs::create_dir_all(root.join("配置/nte")).expect("配置源目录");
-    std::fs::copy(
-        root.join("配置/fixture/Engine.ini"),
-        root.join("配置/nte/Engine.ini"),
-    )
-    .expect("配置源");
 
     let report = root.join("launch.json");
     let status = run(&[
         "--engine",
         "run",
         "--game",
-        "nte",
+        "fixture",
         "--root",
         root.to_str().expect("路径"),
         "--preferences",
@@ -573,6 +565,172 @@ fn launch_wait_and_restore_a_fake_game() {
     }
     assert!(log_text.contains("部署完成"), "日志应记录部署：{log_text}");
     assert!(log_text.contains("恢复完成"), "日志应记录恢复：{log_text}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn game_exit_can_keep_deployment_until_manual_restore() {
+    let _guard = SESSION_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    wait_for_free_session();
+    let (root, preferences) = engine_fixture("keep-deployment");
+    let probe_link = root.join("privilege-probe.dll");
+    match std::os::windows::fs::symlink_file(root.join("version.dll"), &probe_link) {
+        Ok(()) => std::fs::remove_file(&probe_link).unwrap(),
+        Err(error) if error.raw_os_error() == Some(1314) => {
+            eprintln!("跳过：当前环境不能创建 Windows 符号链接");
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        Err(error) => panic!("无法探测符号链接权限：{error}"),
+    }
+    let render = root.join("game/Project/Binaries/Win64");
+    std::fs::copy(binary(), render.join("Game-Win64-Shipping.exe")).unwrap();
+    let mut prefs = launcher_core::preferences::load(&preferences).unwrap();
+    let profile = &mut prefs.games[0];
+    profile.keep_deployment_on_exit = true;
+    profile.launch_arguments = Some(
+        ["--engine", "check", "--sleep-ms", "5000"]
+            .map(String::from)
+            .to_vec(),
+    );
+    launcher_core::preferences::save(&preferences, &prefs).unwrap();
+    let report = root.join("run.json");
+    let invoke = |action: &str| {
+        Command::new(binary())
+            .args(["--engine", action, "--game", "fixture", "--root"])
+            .arg(&root)
+            .arg("--preferences")
+            .arg(&preferences)
+            .arg("--report")
+            .arg(&report)
+            .status()
+            .unwrap()
+    };
+    let status = invoke("run");
+    let text = std::fs::read_to_string(&report).unwrap();
+    assert!(status.success(), "{text}");
+    assert!(
+        text.contains("session:GameExited") && text.contains("\"retained\": true"),
+        "{text}"
+    );
+    assert!(text.contains("\"restored\": false"), "{text}");
+
+    let (record_path, journal) = launcher_core::journal_store::load_for_game(&root, "fixture")
+        .unwrap()
+        .unwrap();
+    let engine = PathBuf::from(journal.engine);
+    let runtime = PathBuf::from(journal.runtime);
+    let backup = PathBuf::from(journal.backup);
+    assert_eq!(runtime.parent(), record_path.parent());
+    assert_eq!(backup.parent(), engine.parent());
+    assert_eq!(std::fs::read(&backup).unwrap(), b"original=\r\n");
+    assert!(render.join("version.dll").is_symlink());
+    let diagnostic = std::fs::read_link(render.join("dlssg_sm86.ini")).unwrap();
+    assert_eq!(diagnostic.parent(), record_path.parent());
+    assert!(engine.is_symlink());
+
+    let status = invoke("restore");
+    let text = std::fs::read_to_string(&report).unwrap();
+    assert!(status.success(), "{text}");
+    assert_eq!(std::fs::read(&engine).unwrap(), b"original=\r\n");
+    assert!(!engine.is_symlink());
+    for path in [
+        record_path,
+        runtime,
+        diagnostic,
+        backup,
+        render.join("version.dll"),
+    ] {
+        assert!(
+            std::fs::symlink_metadata(&path).is_err(),
+            "残留：{}",
+            path.display()
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn failed_direct_launch_waits_until_user_cancels_and_restores() {
+    let _guard = SESSION_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    wait_for_free_session();
+    let (root, preferences) = engine_fixture("manual-fallback");
+    let mut prefs = launcher_core::preferences::load(&preferences).unwrap();
+    prefs.games[0].keep_deployment_on_exit = true;
+    launcher_core::preferences::save(&preferences, &prefs).unwrap();
+    let probe_link = root.join("privilege-probe.dll");
+    match std::os::windows::fs::symlink_file(root.join("version.dll"), &probe_link) {
+        Ok(()) => std::fs::remove_file(&probe_link).unwrap(),
+        Err(error) if error.raw_os_error() == Some(1314) => {
+            eprintln!("跳过：当前环境不能创建 Windows 符号链接");
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        Err(error) => panic!("无法探测符号链接权限：{error}"),
+    }
+    let report = root.join("run.json");
+    let mut engine = Command::new(binary())
+        .args(["--engine", "run", "--game", "fixture", "--root"])
+        .arg(&root)
+        .arg("--preferences")
+        .arg(&preferences)
+        .arg("--report")
+        .arg(&report)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut waiting = false;
+    while Instant::now() < deadline && engine.try_wait().unwrap().is_none() {
+        if launcher_win::ipc::read_status(&root.join("logs/status.json"))
+            .is_some_and(|state| state.phase == "waiting-manual" && state.pid == engine.id())
+        {
+            waiting = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let stop_report = root.join("stop.json");
+    let stopped = run(&[
+        "--engine",
+        "stop",
+        "--game",
+        "fixture",
+        "--root",
+        root.to_str().unwrap(),
+        "--preferences",
+        preferences.to_str().unwrap(),
+        "--report",
+        stop_report.to_str().unwrap(),
+    ]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let engine_exit = loop {
+        if let Some(status) = engine.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = engine.kill();
+            let _ = engine.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(waiting, "无效的假游戏 EXE 应转为手动等待");
+    assert!(stopped.success());
+    assert!(engine_exit.is_some_and(|status| status.success()));
+    let text = std::fs::read_to_string(&report).unwrap();
+    assert!(
+        text.contains("session:Cancelled") && text.contains("verify:clean"),
+        "{text}"
+    );
+    assert!(!root.join(".state/fixture/active.json").exists());
+    assert_eq!(
+        std::fs::read(root.join("game/Project/Saved/Config/Windows/Engine.ini")).unwrap(),
+        b"original=\r\n"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 

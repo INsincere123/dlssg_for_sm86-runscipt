@@ -1,4 +1,4 @@
-# rust/ — Rust 单 EXE 启动器（v0.2.1，M1–M10 已完成）
+# rust/ — Rust 单 EXE 启动器（v0.3.1，组件 0.4.3）
 
 界面 + 引擎都在一个 `DlssgLauncher.exe` 里：不带参数是单窗口界面，带 `--engine` 是引擎。
 计划与任务清单见 [plan/plan.md](plan/plan.md)（源：`plan/plan.json`）。版本号取自
@@ -41,14 +41,22 @@ bin\dlssg_sm86.ini
 bin\version.dll
 bin\alternatives\{winmm,dbghelp,dinput8,dxgi,d3d12}.dll
 bin\dlssg_sm86\{runtime,backend,kernels,xefg}\*.dll
-bin\dlssg_sm86\sr\{sr_kernels,nvngx_dlss}.dll   ← 轻量版没有这一对
+bin\dlssg_sm86\sr\{sr_kernels,nvngx_dlss}.dll
+bin\dlssg_sm86\rr\{rr_kernels,nvngx_dlssd}.dll
 配置\虚幻通用分类\UE{4,5}\{01..05}\Engine.ini
 配置\鸣潮\Engine.ini   配置\异环\Engine.ini
 ```
 
 `bin\` 存在就把负载根切到它，不存在就用启动器根（旧布局照旧可用）。
-`配置\`、`logs\`、`.state\` 始终跟着启动器根。恢复原状时按部署记录里的代理链接
+`logs\`、`.state\` 始终跟着启动器运行根。恢复原状时按部署记录里的代理链接
 反推负载根，所以换过布局也能正确收尾。
+
+开发构建可直接运行 `rust/target/debug/DlssgLauncher.exe` 或 `rust/target/release/DlssgLauncher.exe`，无需先打包。
+没有同级 `bin/` 或组件时，会核验本仓库结构（`rust/Cargo.toml`、`启动脚本/scripts/common/LauncherResources.ps1`、根 INI），
+从仓库根读取 DLL/INI，从 `启动脚本/配置` 读取内置游戏及通用画质源；也支持 `target/<平台>/debug|release`。
+识别相对于 EXE / 运行根进行，不依赖启动时的工作目录，不写死编译机器路径。界面显示实际资源目录，悬停可查看选择规则及画质源根。
+同级资源及显式自定义配置保持优先，资源不完整时不会从其他布局拼凑；自定义相对路径仍相对于运行根。
+日志、部署状态和偏好位置不因资源回退改变，旧会话仍按原部署记录恢复。
 
 恢复优先读取运行根的 `.state`，可回退到旧的 `启动脚本\.state`。已命中的记录在原路径更新，
 持有渲染目录部署锁和适用的 Engine.ini 配置锁，直到恢复和残留检查都通过才删除记录。
@@ -58,57 +66,60 @@ bin\dlssg_sm86\sr\{sr_kernels,nvngx_dlss}.dll   ← 轻量版没有这一对
 新记录同时保存渲染 EXE 和独立官方启动器的完整路径。手动恢复会核验这些进程均已退出，
 无法读取同名候选的路径时会保留部署。旧记录需要原游戏偏好来补足路径。
 
-## 打包（全量 / 轻量 / 超分补丁）
+## 0.4.3 配置与资源
 
+新建游戏默认：插帧 DLSS / 4X / Quality / Optimized=1 / Preset=A，SR 为 Auto-INT8，RR 为 Mixed；HUD 与逐帧计时关闭。已有游戏保留保存的值，旧偏好缺少 RR 字段时继续关闭。完整自定义 INI 未写 SR/RR 时遵循组件上游默认 Off。
+已有偏好保留旧值，缺失的新字段补默认值；启动器版本与组件版本分别显示。
+
+「配置 → 帧生成」支持 SR 自动精确/性能档与强制 M/L 档、RR Off/Mixed/Performance，以及两种插帧引擎各自的 Quality/Performance。
+`DLSSG.Optimized` 位于常用区，仅启用 DLSS 插帧时可编辑。新增参数的标题和选项提供悬停说明，包含作用、默认值、限制及画质取舍。
+高级区最前面是日志等级（关闭/错误/常规/详细四选一）、目录及 FrameTiming。插帧引擎选 DLSS 时只显示 DLSSG 参数，选 XeSS 时只显示 XeSSFG 参数；切换保留各自保存的值。
+高级区域提供六个逐画质档 SR 覆写、HUD、官方 FP16 对比热键、HUD 位置与缩放、FrameTiming。
+关闭帧生成不影响独立使用 SR/RR/HUD；RR 需要游戏本身启用光线重建。SR 同一会话不能混用 INT8 与 PERF 家族。
+Auto-PERF/Auto-INT8 默认只在性能/超级性能画质档加速，其他档位保持原生。
+
+修改配置需要退出并重启游戏；设置了 ToggleOfficialKey 后，可在游戏中热切官方 FP16 做 SR/RR 对比。
+性能档可能改变画质，实际效果需要逐游戏检查。历史组件配置全文仍原样输出，预检按全文计算 SR/RR 资源需求。
+
+SR/RR DLL 继续外置；首次 clone 或升级后，在仓库根目录运行：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File rust/tools/Get-043Resources.ps1
+# 已有官方下载包时可复用：
+powershell -NoProfile -ExecutionPolicy Bypass -File rust/tools/Get-043Resources.ps1 -ArchivePath C:\下载\dlssg-release-0.4.3-x64.zip
 ```
-powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\pack.ps1 -Mode full  -Force -Compress max
-powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\pack.ps1 -Mode light -Force -Compress max
-powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\pack.ps1 -Mode sr    -Force -Compress max -ArchiveOnly
+
+固定版本、官方下载地址、压缩包及四个 DLL 的哈希记录在 `resources/0.4.3.json`。
+工具先核对固定 SHA256 和包内清单，在临时目录验证全部资源后才替换仓库内的 SR/RR；
+旧文件及哈希保存在 `.git/upgrade-backups/0.4.3-<GUID>`，替换失败会回滚。
+不改游戏目录，不更新上游 Git；旧 `.git/upgrade-backups/0.4.2-final` 备份保留。
+
+界面、引擎预检与打包使用共用必需文件清单。缺少 SR/RR 时提示路径，阻止开启相应功能；
+关闭的功能不要求其资源。完整发行包始终包含六个目录。
+
+## 统一全量包
+
+只维护一个包含 SR/RR 的包，不再生成轻量版和超分补丁。
+在 `rust/` 下先构建，只有需要正式打包时才调用第二条命令：
+
+```powershell
+cargo build -p launcher --release
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\pack.ps1 -Force -Compress max
 ```
 
-全量包和轻量包使用同一个 EXE。全量包含 `bin\dlssg_sm86\sr` 下的 `sr_kernels.dll` 和 `nvngx_dlss.dll`，也可以用超分补丁把这两个文件补到轻量包。
+默认或 `-Mode full` 均生成 `DlssgLauncher-v<完整版本>`。旧 `-Mode light/sr` 明确报错，不会生成缺资源的包。
+`-Compress none`（默认）只生成目录；`zip` 逐条目验证大小及 SHA256；`max` 优先 Bandizip 7z/LZMA2 等级9，
+依次回退到 7-Zip、tar+xz，并检查归档及提取出的 SR/RR 文件哈希。`-Zip` 等价于 `-Compress zip`；`-ArchiveOnly` 仅发布压缩包。
+资源与归档校验通过后才替换已有输出。`rust/dist/` 旧产物不代表当前代码。
 
-界面、引擎预检和打包读取同一份必需文件清单。缺少任意一个 DLL 时，「帧生成」设置会列出缺失文件并只开放超分 `Off`。如果档案已保存其他模式，引擎预检会列出缺失路径并阻止启动。轻量包可以用 `Off` 运行，游戏自身超分仍由游戏设置控制。
-
-压缩方式三档（`-Compress`）：
-
-| 档 | 做法 | 校验 |
-|---|---|---|
-| `none`（默认） | 只出目录 | 全量和补丁的两个超分 DLL 都须存在，并各自在包清单出现一次 |
-| `zip` | Deflate（Optimal），等价旧参数 `-Zip` | 逐条目大小 + SHA256 与清单比对 |
-| `max`（极限） | 优先用 `C:\Bandizip\bz.exe` 生成 **7z / LZMA2 等级 9**，依次回退到 7z.exe、tar+xz | 压缩工具完整性检查，提取全量和补丁内的两个超分 DLL 比对 SHA256 |
-
-全量包和补丁在源文件缺失时停止打包并显示缺失路径。目录和压缩文件在临时目录内构建，校验通过后才发布。校验失败时保留已发布的旧产物。
-
-以下是 v0.1 的三种包体积记录。产物名称中的版本随构建版本更新。
-
-| 包 | 解压后 | zip | max（7z） |
-|---|---|---|---|
-| `DlssgLauncher-v0.1-full`（全量） | 219.1 MB / 27 文件 | 87.7 MB | **57.5 MB**（26%） |
-| `DlssgLauncher-v0.1-light`（轻量） | 46.7 MB / 25 文件 | 24.4 MB | **18.8 MB**（40%） |
-| `DlssgLauncher-v0.1-sr-patch`（超分补丁） | 172.4 MB / 3 文件 | 63.2 MB | **38.2 MB**（22%） |
-
-**轻量 + 补丁 = 全量**：逐个文件比过 SHA256 完全一致；功能上也验过——合并后开
-`SuperResolution.Mode=M-Int8` 跑 `--engine run --dry-run` 得 `preflight:ok, resources:5`。
-
-体积上拆分基本不亏：`18.8 + 38.2 = 57.0 MB` 与全量的 57.5 MB 几乎相同，
-但不需要超分的人只要下 18.8 MB。补丁的用法写在该包的 `README-超分补丁.txt` 里
-（把 `bin\` 覆盖到启动器根目录即可）。
-
-`-ArchiveOnly` 只发布校验通过的压缩包。
-
-所有 7z 都做过解压后逐文件 SHA256 复核。
-
-输出到 `rust\dist\`（已 gitignore），每个包里有 `package-manifest.json`（版本、模式、每文件 sha256）
-和给用户看的 `README.txt`。`-Mode full` 要求 `dlssg_sm86\sr` 在库里存在（这两个文件不在 Git 里，
-是本地文件）；`-Mode light` 会显式跳过并打印提示。
-
-说明：`配置\鸣潮\Engine.ini` 只有在档案的 `config_source` 指向它（或游戏名/id 与目录同名）时才会被用上；
-手动添加的游戏可以在「画质」里用 `05-自定义` 指到包内这份文件。
+新版清单资源统一归基础包，历史 `sr` 分类仍可读取；包内 `package-manifest.json` 记录版本、组件版本和逐文件哈希。
+旧 0.4.2 布局及此前分包体积记录属于历史基线，不能用来估计本版体积。
+详细验证及兼容约束见 [0.4.3 适配记录](docs/0.4.3-ADAPTATION.md)。
 
 ## 界面
 
-主窗口一行一个游戏：`[启动] 名称 [帧生成] [画质] [引擎] 状态 … [恢复原状] [移除]`，
+主窗口一行一个游戏：`[启动] 游戏名 [配置] 状态 … [恢复原状] [移除]`，
+游戏目录移到「配置 → 路径」，游戏名用强调色和较大字号显示。
 底栏是 `[扫描游戏] 添加游戏 日志 关于`。
 
 - **改名**：双击列表里的游戏标题进入编辑，输入框会全选原名，回车保存；Esc 放弃，
@@ -125,39 +136,45 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\pack.ps1 -Mode sr   
   如果随后又改回**本次运行开始时的名字**（净改动为零），提示与按钮直接消失，不用重启。
   点它先二次确认，再 `shutdown /r /t 10`；引擎正在跑（部署/恢复/游戏）时改名与重启都置灰。
 
-- **扫描游戏**：只扫 Steam / GOG / Epic 的平台记录与注册表（不翻全盘）。有证据的
-  （UE 打包本体或同目录自带 DLSS-G 组件、或鸣潮/异环的内置模板）直接加进列表，
-  其余进「扫描结果」等确认；每行一个「选择渲染程序」入口。
+- **扫描游戏**：先从 Steam / GOG / Epic 的平台记录与注册表发现安装位置。鸣潮、异环的
+  安装位置确认后，按内置模板自动加入主列表。选择其他游戏后，启动器在后台查找其渲染 EXE，
+  并预选唯一可信的候选。点击「确定」保存后回到主列表。
   Steam 游戏一律写成 **Steam 启动**（`steam.exe -applaunch <AppID>`，AppID 只从
-  `appmanifest_*.acf` 读）；找不到 `Steam.exe` 时进「扫描结果」说明原因，不生成会绕开 Steam 的档案。
+  `appmanifest_*.acf` 读）；找不到 `Steam.exe` 时仍保存平台档案，部署后可等待用户手动启动。
   Epic 游戏写成 **Epic 启动**（`com.epicgames.launcher://apps/<AppName>?action=launch`，
   AppName 只从 `LauncherInstalled.dat` 读）；GOG 保持 Direct——DRM-free，直接起 EXE 就是正常方式。
   鸣潮这类"注册表只登记启动器、游戏本体装在别的盘"的情况（真机：启动器在
   `C:\Program Files\Wuthering Waves`，游戏在 `C:\Games\Wuthering Waves Game`）另有一层
   **浅层兜底**：在固定磁盘前 3 层里按模板的文件夹名找，且必须 `<目录>\<渲染 EXE>` 真的存在
   才算，找到多个只报歧义；实测 3 个固定磁盘只读 317 个目录、16 毫秒左右，有目录上限并跳过系统目录。
-- **添加游戏**：手动选目录 → 扫描候选 → 确认渲染程序。目录在平台库里时自动改成平台启动：
+- **添加游戏**：浏览并选定目录后自动扫描候选，也可以直接输入路径后点「扫描目录」。
+  扫描期间可取消，扫描结果可重试。目录在平台库里时自动改成平台启动：
   Steam（`<库>\steamapps\common\<installdir>` 且有匹配清单，`Steam.exe` 取注册表或库根）或
   Epic（`LauncherInstalled.dat` 里目录对得上，写 AppName）；两个平台都对不上才保持 Direct。
-  档案写着 Steam/Epic 却缺 AppID、AppName 或 `Steam.exe` 时，引擎**直接拒绝规划**，不会退回
-  "直接起渲染 EXE"——那等于绕开平台，Steamworks 游戏（影之刃零）还会自己要求 Steam 重启，
-  部署会在真正在跑的进程出现之前被恢复，日志看着"部署完成"，游戏却没注入。
-- **帧生成**：包含组件设置与 6 种代理。异环建议用 `winmm.dll`。有部署记录时锁定代理，
-  恢复后窗口会自动更新，点保存时还会复查部署状态。
-- **引擎**：可重新识别或手动校准。识别结果只更新对应游戏。证据冲突或不足时保留原声明。
-- **画质**：确认 UE4／UE5 后可选择四档画质或 `05-自定义`。缺少游戏配置目录时，
-  请选该游戏实际读取 `Engine.ini` 的目录。保存时同时验证配置源和目标目录。
-  尚未确认 UE4／UE5 的档案无法使用画质设置，启动时跳过 Engine.ini 部署。
-- 设置窗口绑定打开时的游戏。切换列表选择后，保存仍写入窗口标题注明的档案。
+  已知的平台或官方入口不可用时，部署后等待用户手动打开游戏。
+- **配置**：一个窗口包含「帧生成｜画质｜引擎｜路径｜高级」，默认打开帧生成，各页共用保存和取消。
+  帧生成包含组件设置与 6 种代理。画质在确认 UE4／UE5 后开放，仍在本页选择游戏实际读取的配置目录。
+  引擎识别和校准作用于当前草稿的渲染 EXE。路径页可纠正游戏目录内的渲染 EXE，并可选择单独的启动入口。
+  「恢复自动识别」清除启动覆盖。配置绑定打开时的游戏；游戏运行或有待恢复部署时禁止更改，保存时再次核验。
+- **高级**：可按游戏勾选「游戏退出后保留部署」，默认退出后自动恢复。勾选后，已核验的游戏会话结束时保留
+  代理、资源链接和部署记录，可从原游戏入口再次启动。要撤销部署、重新部署或修改配置时，关闭游戏和独立官方启动器，
+  再点游戏行的「恢复原状」。
+  启动超时、中止或部分部署失败仍走原有的恢复流程。
+  鸣潮的「热重启等待时间」默认 10 秒，可改为 1–3600 秒。游戏退出后在这段时间内重新启动，继续使用本次部署。
 - 启动、恢复和结束游戏都交给独立的提权子进程。界面会显示等待授权、子进程已创建、
   引擎已接管或最终结果。取消 UAC、引擎会话占用和启动失败都有各自的提示。
-  启动请求只有收到对应子进程的接管确认后才自动收进托盘。恢复和结束游戏完成后弹出结果卡片。
+  收到自动启动的接管确认后可收进托盘。等待手动启动时保留界面。恢复和结束游戏完成后弹出结果卡片。
 - 子进程创建后，等待接管确认 15 秒或等待恢复类操作结果 180 秒仍无消息，会提示等待超时，
   同时继续跟踪原子进程。迟到的接管确认不会再自动隐藏窗口。对一个正在处理的启动请求，
   仍可向同一游戏提交一次「中止并恢复」请求。交接报告在 `logs/ui-<操作>-<请求ID>.json`。
-- **会话**：Steam、Epic 和通用 Direct 启动最多等 120 秒。等待过程中可点「中止并恢复」。
-  游戏运行后可用「结束并恢复」，它仅结束路径核验通过的渲染程序和该游戏独立的官方启动器。
-  鸣潮保留热重启窗口，异环保留首次退出策略。自动恢复允许官方启动器继续运行。
+- **会话**：启用手动覆盖时使用所选 EXE，否则依次使用 Steam／Epic、内置官方启动器或游戏 EXE。
+  直启子进程启动后 3 秒内退出时，继续在 120 秒启动窗口内寻找后续渲染实例。自动入口不可用时，
+  界面提示从平时使用的入口打开游戏。120 秒内未发现游戏会恢复，期间可点「中止并恢复」。
+  「结束并恢复」仅结束路径核验通过的渲染程序和已知的独立官方启动器；单独填写的启动覆盖不增加结束目标。
+  鸣潮按高级页设置等待热重启，异环在首次退出时结束会话。自动恢复允许官方启动器继续运行。
+  引擎和界面按完整路径核验渲染进程，并持有可用的 Windows 等待句柄直到进程退出。
+  枚举负责发现新实例，自动恢复前会重新核验目标均已退出。没有已核验目标在运行且存在路径暂不可读的同名进程时，
+  会话监控默认每秒复查，最多等待 5 秒。若仍无法核验，保留部署记录并报告错误。
 - **托盘**：左键单击图标 = 打开窗口，右键 = 菜单（显示窗口 / 打开日志目录 / 退出）。
   关闭主窗口会退出 GUI 进程，留下同一 EXE 的原生托盘进程。启动引擎确认接管后也会收进托盘，
   托盘继续等引擎结果，启动失败时会自动打开窗口并显示原因。重新打开会读入已保存的设置并刷新游戏列表。
@@ -196,7 +213,7 @@ DlssgLauncher.exe --ui-preview restore-ok|restore-fail|framegen|quality|scan
 cd rust
 # 引擎识别：需要 DLSSG_UE_PROBE=<游戏目录>、DLSSG_UE_PROBE_EXE=<渲染 EXE>
 cargo test -p launcher-core --lib unreal -- --ignored --nocapture probe_real_game
-# 平台扫描：读本机 Steam/GOG/Epic 记录与注册表（内置游戏带浅层兜底），打印可添加/待确认清单
+# 扫描计时：分别测量安装发现和赛马娘日服渲染 EXE 扫描，不写偏好
 cargo test -p launcher --bin DlssgLauncher scan -- --ignored --nocapture probe_real_scan
 # 显卡名称：只读枚举本机 NVIDIA 显卡、状态备份与窗口初始按钮，不写注册表
 cargo test -p launcher gpu -- --ignored --nocapture probe_real_gpu
@@ -224,3 +241,5 @@ powershell -NoProfile -ExecutionPolicy Bypass -File rust\tools\check.ps1
 cd rust\spike; cargo build --release
 powershell -NoProfile -ExecutionPolicy Bypass -File rust\tools\measure-spike.ps1 -HoldMs 4000
 ```
+
+“中止并恢复 / 结束并恢复”同时结束游戏与其官方启动器。鸣潮包含已记录入口旁数字版本目录内的 launcher_main.exe、launcher.exe 和 launcher_updater.exe，按完整路径核验；旧记录也使用记录中的启动器路径补足。Steam/Epic 客户端不作为结束目标。正常退出后的自动恢复策略不变。

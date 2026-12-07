@@ -23,6 +23,43 @@ use launcher_core::resources::{Deployment, ProxyChoice};
 use launcher_core::session::ExecutableTargets;
 
 /// 一次运行需要的全部路径与信息。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchKind {
+    Manual,
+    Direct,
+    Platform,
+    Official,
+    Override,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchEntry {
+    kind: LaunchKind,
+    executable: PathBuf,
+    arguments: Vec<String>,
+    uri: Option<String>,
+}
+
+impl LaunchEntry {
+    pub fn description(&self) -> String {
+        if self.kind == LaunchKind::Manual {
+            return "部署后等待手动启动".to_owned();
+        }
+        self.uri
+            .clone()
+            .unwrap_or_else(|| self.executable.display().to_string())
+    }
+
+    fn executable(kind: LaunchKind, path: PathBuf, arguments: Vec<String>) -> Self {
+        Self {
+            kind,
+            executable: path,
+            arguments,
+            uri: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunPlan {
     pub game_id: String,
@@ -35,8 +72,8 @@ pub struct RunPlan {
     pub render_executable: PathBuf,
     /// 实际启动的 EXE（官方启动器；未配置时等于渲染程序）。
     pub launch_executable: PathBuf,
-    /// 官方启动器的进程名（用于等待它出现）；直接启动渲染程序时为 `None`。
-    pub launcher_process_name: Option<String>,
+    launch_kind: LaunchKind,
+    official_launchers: Vec<PathBuf>,
     /// 发现尚未恢复的部署记录。
     pub adopted: bool,
     /// 渲染目录（资源与代理链接都落在这里）。
@@ -47,9 +84,9 @@ pub struct RunPlan {
     pub engine_path: PathBuf,
     /// 明文配置源。
     pub engine_source: PathBuf,
-    /// 诊断 INI（`dlssg_sm86.ini`）的运行时副本（`%TEMP%`）。
+    /// 诊断 INI（`dlssg_sm86.ini`）的运行时副本。
     pub runtime_path: PathBuf,
-    /// `Engine.ini` 的只读副本（`%TEMP%`，与诊断 INI 分开）。
+    /// `Engine.ini` 的只读副本，与诊断 INI 分开。
     pub engine_runtime_path: PathBuf,
     pub backup_path: PathBuf,
     /// 部署记录位置。
@@ -66,6 +103,7 @@ pub struct RunPlan {
     pub launch_uri: Option<String>,
     /// 档案里声明的会话策略文本。
     pub session_policy: Option<String>,
+    pub keep_deployment_on_exit: bool,
 }
 
 /// 平台相关的输入（真实路径来自注册表/环境变量，测试里注入假值）。
@@ -79,16 +117,60 @@ pub struct PlatformPaths {
     pub pid: u32,
 }
 
-/// 负载根：正式包里 DLL 与 INI 放在 `<根>\bin`，exe 留在根目录。
-///
-/// `bin` 存在就用它，不存在就退回启动器根——旧布局（资源直接摊在根目录）继续能用。
+/// Recognize this repository by layout, without cwd or a compiled absolute path.
+fn repository_root_of(launcher_root: &Path) -> Option<PathBuf> {
+    let matches = |root: &Path| {
+        root.join("rust/Cargo.toml").is_file()
+            && root
+                .join("启动脚本/scripts/common/LauncherResources.ps1")
+                .is_file()
+            && root.join("dlssg_sm86.ini").is_file()
+    };
+    if matches(launcher_root) {
+        return Some(launcher_root.to_path_buf());
+    }
+    // rust/target/{debug,release}, including target/<triple>/{debug,release}.
+    if !matches!(launcher_root.file_name()?.to_str()?, "debug" | "release") {
+        return None;
+    }
+    for target in launcher_root.ancestors().skip(1).take(2) {
+        if target.file_name().and_then(|n| n.to_str()) != Some("target") {
+            continue;
+        }
+        let rust = target.parent()?;
+        if rust.file_name().and_then(|n| n.to_str()) != Some("rust") {
+            return None;
+        }
+        let root = rust.parent()?;
+        return matches(root).then(|| root.to_path_buf());
+    }
+    None
+}
+
+/// Prefer the portable bin layout, then local resources, then a recognized repository build.
+/// A present but incomplete local payload is reported as missing rather than mixed with another version.
 pub fn resource_root_of(launcher_root: &Path) -> PathBuf {
     let bin = launcher_root.join("bin");
     if bin.is_dir() {
-        bin
-    } else {
-        launcher_root.to_path_buf()
+        return bin;
     }
+    if launcher_root.join("dlssg_sm86.ini").exists()
+        || launcher_root.join("version.dll").exists()
+        || launcher_root.join("dlssg_sm86").exists()
+    {
+        return launcher_root.to_path_buf();
+    }
+    repository_root_of(launcher_root).unwrap_or_else(|| launcher_root.to_path_buf())
+}
+
+/// Built-in configuration sources follow the same recognized repository; user paths stay relative to the runtime root.
+pub fn configuration_root_of(launcher_root: &Path) -> PathBuf {
+    if launcher_root.join("配置").is_dir() {
+        return launcher_root.to_path_buf();
+    }
+    repository_root_of(launcher_root)
+        .map(|root| root.join("启动脚本"))
+        .unwrap_or_else(|| launcher_root.to_path_buf())
 }
 
 /// 按记录中代理链接的目标反推原负载根，兼容只保存代理文件名的旧记录。
@@ -139,7 +221,7 @@ pub fn plan(profile: &GameProfile, paths: &PlatformPaths) -> Result<RunPlan> {
     }
     let relative = profile.render_executable.as_deref().ok_or_else(|| {
         Error::invalid(format!(
-            "游戏「{}」还没有确定渲染程序；请重新添加一次游戏。",
+            "游戏「{}」还没有确定渲染程序，请在「配置 → 路径」选择。",
             profile.name
         ))
     })?;
@@ -188,116 +270,14 @@ pub fn plan(profile: &GameProfile, paths: &PlatformPaths) -> Result<RunPlan> {
     };
     if deploy_engine && !engine_source.is_file() {
         return Err(Error::invalid(format!(
-            "缺少明文配置源：{}\n把一份 Engine.ini 放到这个路径，或在「画质」里用 05-自定义 指定一个已有文件；\
+            "缺少明文配置源：{}\n把一份 Engine.ini 放到这个路径，或在「配置 → 画质」里用 05-自定义 指定一个已有文件；\
              如果这个游戏不需要改配置，把它的 config_dir 留空即可。",
             engine_source.display()
         )));
     }
 
-    // Steam 档案必须真的由 Steam 拉起。以前缺 `launch_executable` 时会退回"直接起渲染 EXE"：
-    // 那等于绕开 Steam，Steamworks 游戏（影之刃零）还会自己要求 Steam 重启，部署会在真正
-    // 在跑的进程出现之前就被恢复——日志写着"部署完成"，游戏却没注入。这种档案现在直接拒绝，
-    // 缺 Steam.exe 时按注册表补一次。
-    let steam_mode = profile.launch_mode.eq_ignore_ascii_case("Steam");
-    // Epic 同理：由 Epic 启动器按 URI 拉起，绝不直接起渲染 EXE。
-    let epic_mode = profile.launch_mode.eq_ignore_ascii_case("Epic");
-    let declared_launch = profile
-        .launch_executable
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let launch_executable = if steam_mode {
-        let path = match declared_launch {
-            Some(value) => {
-                let candidate = PathBuf::from(value);
-                if candidate.is_absolute() {
-                    candidate
-                } else {
-                    profile.directory.join(candidate)
-                }
-            }
-            None => launcher_win::registry::steam_install_directory()
-                .map(|steam| steam.join("Steam.exe"))
-                .filter(|candidate| candidate.is_file())
-                .ok_or_else(|| {
-                    Error::invalid(format!(
-                        "游戏「{}」是 Steam 启动，但档案里没有 Steam.exe，注册表里也没找到 Steam。\
-                         请确认 Steam 已安装，或删掉这条重新「添加游戏」。",
-                        profile.name
-                    ))
-                })?,
-        };
-        if !path.is_file() {
-            return Err(Error::invalid(format!(
-                "游戏「{}」是 Steam 启动，但启动程序不存在：{}\n\
-                 Steam 游戏必须由 Steam 拉起，不能直接启动渲染 EXE。",
-                profile.name,
-                path.display()
-            )));
-        }
-        path
-    } else if epic_mode {
-        // Epic 由启动器 URI 拉起，不存在"启动 EXE"这一步。
-        render_executable.clone()
-    } else {
-        match declared_launch {
-            Some(value) => {
-                let candidate = PathBuf::from(value);
-                if candidate.is_absolute() {
-                    candidate
-                } else {
-                    profile.directory.join(candidate)
-                }
-            }
-            None => render_executable.clone(),
-        }
-    };
-    // Steam 的启动参数只有一个来源：AppID。档案里没写参数时按 AppID 现算，
-    // 免得旧档案留着空参数被当成"直接启动"。
-    let launch_arguments = if steam_mode {
-        let app_id = profile
-            .app_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                Error::invalid(format!(
-                    "游戏「{}」是 Steam 启动，但档案里没有 AppID；请删掉这条重新「添加游戏」，\
-                     并选 Steam 库里的游戏目录。",
-                    profile.name
-                ))
-            })?;
-        launcher_core::steam::launch_arguments(app_id).map_err(|error| {
-            Error::invalid(format!("游戏「{}」的 AppID 无效：{error}", profile.name))
-        })?
-    } else {
-        profile.launch_arguments.clone().unwrap_or_default()
-    };
-    // Epic 的启动方式是协议 URI；AppName 只从档案来（扫描/添加时取自 Epic 清单）。
-    let launch_uri = if epic_mode {
-        let app_name = profile
-            .epic_app_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| {
-                Error::invalid(format!(
-                    "游戏「{}」是 Epic 启动，但档案里没有 AppName；请删掉这条重新「添加游戏」，\
-                     并选 Epic 库里的游戏目录。",
-                    profile.name
-                ))
-            })?;
-        Some(
-            launcher_core::platform::epic_launch_uri(app_name).map_err(|error| {
-                Error::invalid(format!(
-                    "游戏「{}」的 Epic AppName 无效：{error}",
-                    profile.name
-                ))
-            })?,
-        )
-    } else {
-        None
-    };
+    let launch = resolve_launch_entry(profile, &render_executable);
+    let official_launchers = official_process_paths(profile, &render_executable);
     let proxy = ProxyChoice::from_index(&profile.proxy_index.to_string())?;
     let stem = format!("dlssg_sm86-{}-{}", profile.id, paths.pid);
     // 负载根：正式包里 DLL/INI 在 `<根>\bin`（`bin` 不存在时退回根，旧布局照旧）。
@@ -329,45 +309,52 @@ pub fn plan(profile: &GameProfile, paths: &PlatformPaths) -> Result<RunPlan> {
         }
     }
 
+    let engine_path = match (&profile.config_dir, deploy_engine) {
+        (Some(directory), true) => PathBuf::from(directory.trim()).join("Engine.ini"),
+        _ => PathBuf::new(),
+    };
+    // 保留部署可能跨重启，运行时副本放在状态目录；原件备份与原件同卷，以便原子移动。
+    let state_directory = paths
+        .launcher_root
+        .join(&journal_relative)
+        .with_file_name("");
+    let runtime_directory = if profile.keep_deployment_on_exit {
+        &state_directory
+    } else {
+        &paths.temp_directory
+    };
+    let backup_path = if profile.keep_deployment_on_exit && deploy_engine {
+        engine_path.with_file_name(format!("Engine.ini.{stem}.bak"))
+    } else {
+        runtime_directory.join(format!("{stem}.bak.ini"))
+    };
     Ok(RunPlan {
         game_id: profile.id.clone(),
         game_name: profile.name.clone(),
         game_directory: profile.directory.clone(),
         resource_root: resource_root.clone(),
         adopted,
-        launcher_process_name: if launch_executable == render_executable {
-            None
-        } else {
-            Some(
-                profile
-                    .launcher_process_name
-                    .clone()
-                    .unwrap_or_else(|| process_name(&launch_executable)),
-            )
-        },
-        launch_executable: launch_executable.clone(),
+        launch_kind: launch.kind,
+        official_launchers,
+        launch_executable: launch.executable,
         render_executable: render_executable.clone(),
         render_directory: render_directory.clone(),
         project_directory: project_directory.clone(),
-        engine_path: match (&profile.config_dir, deploy_engine) {
-            (Some(directory), true) if !directory.trim().is_empty() => {
-                PathBuf::from(directory.trim()).join("Engine.ini")
-            }
-            _ => PathBuf::new(),
-        },
+        engine_path,
         engine_source,
-        runtime_path: paths.temp_directory.join(format!("{stem}.ini")),
-        engine_runtime_path: paths.temp_directory.join(format!("{stem}-engine.ini")),
-        backup_path: paths.temp_directory.join(format!("{stem}.bak.ini")),
+        runtime_path: runtime_directory.join(format!("{stem}.ini")),
+        engine_runtime_path: runtime_directory.join(format!("{stem}-engine.ini")),
+        backup_path,
         journal_path,
         proxy_index: profile.proxy_index,
         proxy_relative: proxy.relative().to_string_lossy().into_owned(),
         launch_mode: profile.launch_mode.clone(),
         app_id: profile.app_id.clone(),
         settings: profile.settings.clone().unwrap_or_default(),
-        launch_arguments,
-        launch_uri,
+        launch_arguments: launch.arguments,
+        launch_uri: launch.uri,
         session_policy: profile.session_policy.clone(),
+        keep_deployment_on_exit: profile.keep_deployment_on_exit,
     })
 }
 
@@ -380,12 +367,6 @@ pub fn preflight(plan: &RunPlan) -> Vec<String> {
         missing.push(format!(
             "渲染程序不存在：{}",
             plan.render_executable.display()
-        ));
-    }
-    if plan.launcher_process_name.is_some() && !plan.launch_executable.is_file() {
-        missing.push(format!(
-            "官方启动器不存在：{}",
-            plan.launch_executable.display()
         ));
     }
     let proxy_target = plan.resource_root.join(&plan.proxy_relative);
@@ -403,6 +384,20 @@ pub fn preflight(plan: &RunPlan) -> Vec<String> {
         for path in launcher_core::resources::missing_super_resolution_files(&plan.resource_root) {
             missing.push(format!(
                 "缺少超分资源：{}。补齐资源，或把 SuperResolution.Mode 设为 Off。",
+                path.display()
+            ));
+        }
+    }
+    if let Some(custom) = &plan.settings.custom_ini {
+        if let Err(error) = launcher_core::settings::Settings::from_effective_ini(custom) {
+            missing.push(format!("自定义组件配置无效：{error}"));
+        }
+    }
+    if plan.settings.requires_ray_reconstruction_resources() {
+        for path in launcher_core::resources::missing_ray_reconstruction_files(&plan.resource_root)
+        {
+            missing.push(format!(
+                "缺少光线重建资源：{}。补齐资源，或把 RayReconstruction.Mode 设为 Off。",
                 path.display()
             ));
         }
@@ -501,6 +496,159 @@ pub fn launcher_path(profile: &GameProfile) -> Option<PathBuf> {
     })
 }
 
+fn builtin_launcher(profile: &GameProfile) -> Option<PathBuf> {
+    use launcher_core::builtin;
+    let game = builtin::known_games()
+        .iter()
+        .find(|game| game.id == profile.id)?;
+    builtin::launcher_path(game, None, &profile.directory).or_else(|| {
+        let entries = launcher_win::registry::uninstall_entries();
+        let mut candidates = entries
+            .iter()
+            .filter(|entry| builtin::entry_matches(game, entry))
+            .filter_map(|entry| builtin::launcher_path(game, Some(entry), &profile.directory))
+            .collect::<Vec<_>>();
+        candidates.sort();
+        candidates.dedup();
+        (candidates.len() == 1).then(|| candidates.remove(0))
+    })
+}
+
+fn official_path(profile: &GameProfile, render: &Path) -> Option<PathBuf> {
+    launcher_path(profile)
+        .filter(|path| path != render && path.is_file())
+        .or_else(|| builtin_launcher(profile))
+}
+
+pub fn resolve_launch_entry(profile: &GameProfile, render: &Path) -> LaunchEntry {
+    use LaunchKind::*;
+    let choose = |kind, path, args| LaunchEntry::executable(kind, path, args);
+    let manual = || choose(Manual, PathBuf::new(), Vec::new());
+    if let Some(path) = profile
+        .launch_override
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|path| {
+            path.is_absolute()
+                && path.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        })
+    {
+        return choose(Override, path, Vec::new());
+    }
+    let steam = profile.launch_mode.eq_ignore_ascii_case("Steam");
+    let epic = profile.launch_mode.eq_ignore_ascii_case("Epic");
+    if steam {
+        let path = launcher_path(profile)
+            .filter(|path| path.is_file())
+            .or_else(|| {
+                launcher_win::registry::steam_install_directory()
+                    .map(|directory| directory.join("Steam.exe"))
+                    .filter(|path| path.is_file())
+            });
+        let args = profile
+            .app_id
+            .as_deref()
+            .and_then(|id| launcher_core::steam::launch_arguments(id).ok());
+        return match (path, args) {
+            (Some(path), Some(args)) => choose(Platform, path, args),
+            _ => manual(),
+        };
+    }
+    if epic {
+        return match profile
+            .epic_app_name
+            .as_deref()
+            .and_then(|name| launcher_core::platform::epic_launch_uri(name).ok())
+        {
+            Some(uri) => LaunchEntry {
+                uri: Some(uri),
+                ..choose(Platform, PathBuf::new(), Vec::new())
+            },
+            None => manual(),
+        };
+    }
+    if let Some(path) = official_path(profile, render) {
+        return choose(
+            Official,
+            path,
+            profile.launch_arguments.clone().unwrap_or_default(),
+        );
+    }
+    if profile.launch_executable.is_some() && launcher_path(profile).as_deref() != Some(render)
+        || matches!(profile.id.as_str(), "wuthering" | "nte")
+    {
+        return manual();
+    }
+    choose(
+        Direct,
+        render.to_path_buf(),
+        profile.launch_arguments.clone().unwrap_or_default(),
+    )
+}
+
+fn official_process_paths(profile: &GameProfile, render: &Path) -> Vec<PathBuf> {
+    if profile.launch_mode.eq_ignore_ascii_case("Steam")
+        || profile.launch_mode.eq_ignore_ascii_case("Epic")
+    {
+        return Vec::new();
+    }
+    let path = official_path(profile, render).or_else(|| launcher_path(profile));
+    let name = profile.launcher_process_name.as_deref().or_else(|| {
+        launcher_core::builtin::known_games()
+            .iter()
+            .find(|game| game.id == profile.id)
+            .map(|game| game.launcher_process)
+    });
+    launcher_targets(&profile.launch_mode, render, path.as_deref(), name)
+}
+
+/// WuWa's bootstrap exits after handing off to its versioned launcher UI.
+/// Inspect only immediate numeric version directories beside the recorded bootstrap.
+fn wuthering_launcher_children(launcher: &Path) -> Vec<PathBuf> {
+    if !launcher
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("launcher.exe"))
+    {
+        return Vec::new();
+    }
+    let Some(parent) = launcher.parent() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let components: Vec<_> = name.split('.').collect();
+        if components.len() != 4
+            || !components
+                .iter()
+                .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        if !entry
+            .file_type()
+            .is_ok_and(|t| t.is_dir() && !t.is_symlink())
+        {
+            continue;
+        }
+        for executable in ["launcher_main.exe", "launcher.exe", "launcher_updater.exe"] {
+            let path = entry.path().join(executable);
+            if path.is_file() {
+                paths.push(path);
+            }
+        }
+    }
+    paths.sort();
+    paths
+}
+
 /// 官方启动器与渲染程序分开核验，平台客户端从来不是游戏的结束目标。
 fn launcher_targets(
     mode: &str,
@@ -515,6 +663,10 @@ fn launcher_targets(
         return Vec::new();
     };
     let mut paths = vec![launcher.to_path_buf()];
+    if launcher_name.is_some_and(|name| name.eq_ignore_ascii_case("launcher.exe")) {
+        paths.extend(wuthering_launcher_children(launcher));
+    }
+
     if launcher
         .file_name()
         .is_some_and(|name| name.eq_ignore_ascii_case("NTELauncher.exe"))
@@ -528,12 +680,7 @@ fn launcher_targets(
 fn profile_processes(profile: &GameProfile) -> Result<DeploymentProcesses> {
     let render =
         render_path(profile).ok_or_else(|| Error::invalid("没有配置渲染程序完整路径。"))?;
-    let launchers = launcher_targets(
-        &profile.launch_mode,
-        &render,
-        launcher_path(profile).as_deref(),
-        profile.launcher_process_name.as_deref(),
-    );
+    let launchers = official_process_paths(profile, &render);
     Ok(DeploymentProcesses { render, launchers })
 }
 
@@ -585,25 +732,25 @@ fn ensure_processes_stopped(paths: &DeploymentProcesses, automatic: bool) -> Res
     Ok(())
 }
 
+pub fn recorded_or_profile_render(
+    profile: Option<&GameProfile>,
+    journal: Option<&Journal>,
+) -> Option<PathBuf> {
+    journal
+        .and_then(|journal| journal.processes.as_ref())
+        .map(|processes| processes.render.clone())
+        .or_else(|| profile.and_then(render_path))
+}
+
 /// 界面只把确认匹配完整渲染路径的目标视为运行中。
 pub fn is_game_running(
     profile: Option<&GameProfile>,
     journal: Option<&Journal>,
     entries: &[launcher_core::ops::ProcessEntry],
 ) -> bool {
-    let render = journal
-        .and_then(|journal| journal.processes.as_ref())
-        .map(|processes| processes.render.clone())
-        .or_else(|| profile.and_then(render_path));
-    let Some(render) = render else {
-        return false;
-    };
-    let Ok(targets) = ExecutableTargets::new(&[render]) else {
-        return false;
-    };
-    targets
-        .matching(entries)
-        .is_ok_and(|matched| !matched.is_empty())
+    recorded_or_profile_render(profile, journal)
+        .and_then(|render| ExecutableTargets::new(&[render]).ok())
+        .is_some_and(|targets| targets.running_count(entries).is_ok_and(|count| count != 0))
 }
 
 /// 结束已核验的渲染进程及官方启动器，并请求原会话正常恢复。
@@ -616,11 +763,22 @@ pub fn stop(
     use launcher_win::activate::SessionCancellation;
 
     let existing = journal_store::load_for_game(launcher_root, &profile.id)?;
-    let paths = match &existing {
+    let mut paths = match &existing {
         Some((_, journal)) => recorded_processes(journal, Some(profile))?,
         None => profile_processes(profile)?,
     };
 
+    // Enrich older WuWa records using their own recorded bootstrap, never today's profile path.
+    if profile.id == "wuthering" {
+        let extra: Vec<_> = paths
+            .launchers
+            .iter()
+            .flat_map(|p| wuthering_launcher_children(p))
+            .collect();
+        paths.launchers.extend(extra);
+        paths.launchers.sort();
+        paths.launchers.dedup();
+    }
     let mut executables = paths.launchers.clone();
     executables.push(paths.render.clone());
     let targets = ExecutableTargets::new(&executables)?;
@@ -636,27 +794,30 @@ pub fn stop(
     ensure_processes_stopped(&paths, false)?;
 
     if let Some((path, journal)) = existing {
-        if SessionCancellation::request(&journal.session)? {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-            loop {
-                match journal_store::load(&path)? {
-                    None => break,
-                    Some(current) if current.session != journal.session => {
-                        return Err(Error::invalid("部署会话已变化，停止等待并保留新记录。"));
-                    }
-                    Some(_) if std::time::Instant::now() >= deadline => {
-                        return Err(Error::unavailable(
-                            "已请求结束会话，但引擎尚未完成恢复。请保留部署记录并查看日志。",
-                        ));
-                    }
-                    Some(_) => std::thread::sleep(std::time::Duration::from_millis(250)),
-                }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let result = loop {
+            let Some(current) = journal_store::load(&path)? else {
+                break "引擎已完成恢复".to_owned();
+            };
+            if current.session != journal.session {
+                return Err(Error::invalid("部署会话已变化，停止等待并保留新记录。"));
             }
-            summary.message = format!("已结束 {} 个进程；引擎已完成恢复", summary.killed.len());
-        } else {
-            let result = restore_record(launcher_root, path, journal, &paths)?;
-            summary.message = format!("已结束 {} 个进程；{result}", summary.killed.len());
-        }
+            // 引擎可能刚决定保留部署。取消事件随引擎关闭后，在此接手恢复同一条记录。
+            if !SessionCancellation::request(&current.session)? {
+                break match restore_record(launcher_root, path.clone(), current, &paths) {
+                    Ok(result) => result,
+                    Err(_) if journal_store::load(&path)?.is_none() => "引擎已完成恢复".to_owned(),
+                    Err(error) => return Err(error),
+                };
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(Error::unavailable(
+                    "已请求结束会话，但引擎尚未完成恢复。请保留部署记录并查看日志。",
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        };
+        summary.message = format!("已结束 {} 个进程；{result}", summary.killed.len());
         summary.restored = true;
     } else {
         summary.message = format!("已结束 {} 个进程；没有未完成的部署", summary.killed.len());
@@ -791,7 +952,7 @@ fn rollback_error(
 /// （便携包里配置目录按中文名放，与 `启动脚本\配置\异环` 同名）。都不存在时返回按 id 的路径，
 /// 让报错信息指向约定位置。
 fn default_engine_source(paths: &PlatformPaths, profile: &GameProfile) -> PathBuf {
-    let root = paths.launcher_root.join("配置");
+    let root = configuration_root_of(&paths.launcher_root).join("配置");
     let by_id = root.join(&profile.id).join("Engine.ini");
     if by_id.is_file() {
         return by_id;
@@ -900,6 +1061,7 @@ pub struct RunSummary {
     pub engine_copy: bool,
     pub launched: bool,
     pub restored: bool,
+    pub retained: bool,
     pub render: PathBuf,
     pub engine: PathBuf,
     pub launch: PathBuf,
@@ -921,6 +1083,7 @@ impl RunSummary {
             engine_copy: bool,
             launched: bool,
             restored: bool,
+            retained: bool,
             render: String,
             engine: String,
             launch: String,
@@ -936,6 +1099,7 @@ impl RunSummary {
             engine_copy: self.engine_copy,
             launched: self.launched,
             restored: self.restored,
+            retained: self.retained,
             render: self.render.display().to_string(),
             engine: self.engine.display().to_string(),
             launch: self.launch.display().to_string(),
@@ -949,12 +1113,76 @@ impl RunSummary {
     }
 }
 
+pub const MANUAL_START_PHASE: &str = "waiting-manual";
+pub const DIRECT_START_PHASE: &str = "waiting-direct";
+pub const MANUAL_START_MESSAGE: &str = "等待游戏启动，请从平时使用的入口打开游戏";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartupFeedback {
+    Pending,
+    Manual,
+    Accepted,
+}
+
+fn publish_startup_phase(root: &Path, game_id: &str, phase: &str, message: &str) {
+    let status = launcher_win::ipc::StatusSnapshot::new(game_id, phase, message);
+    let path = crate::about::logs_directory(root).join("status.json");
+    let _ = launcher_win::ipc::write_status(&path, &status);
+}
+
+/// 直启的子进程可能只是同路径的短命中转进程。
+struct StartupProbe<'a> {
+    tracker: &'a launcher_win::WinProcessTracker,
+    targets: &'a ExecutableTargets,
+    initial: std::cell::RefCell<Option<(launcher_win::Spawned, std::time::Instant)>>,
+    report_ready: &'a dyn Fn(bool),
+    feedback: &'a std::cell::Cell<StartupFeedback>,
+}
+
+impl launcher_core::ops::ProcessProbe for StartupProbe<'_> {
+    fn list(&self) -> Result<Vec<launcher_core::ops::ProcessEntry>> {
+        use std::time::Duration;
+        let mut entries = self.tracker.list()?;
+        let mut initial = self.initial.borrow_mut();
+        let mut direct_exited = false;
+        if let Some((child, launched_at)) = initial.as_ref() {
+            direct_exited = child.try_wait()?.is_some();
+            let probation = launched_at.elapsed() < Duration::from_secs(3);
+            if probation || direct_exited {
+                entries.retain(|entry| entry.pid != child.pid);
+            }
+            if direct_exited || !probation {
+                initial.take();
+            }
+        }
+        if self.feedback.get() != StartupFeedback::Accepted {
+            let running = self
+                .targets
+                .running_count(&entries)
+                .is_ok_and(|count| count > 0);
+            if running {
+                (self.report_ready)(false);
+            } else if direct_exited {
+                (self.report_ready)(true);
+            }
+        }
+        Ok(entries)
+    }
+
+    fn current(&self) -> Result<launcher_core::ops::ProcessEntry> {
+        self.tracker.current()
+    }
+    fn started_at(&self, pid: u32) -> Result<std::time::SystemTime> {
+        self.tracker.started_at(pid)
+    }
+}
+
 /// 按计划执行（`dry_run` 只模拟，不落盘），随后恢复。
 pub fn execute(
     plan: &RunPlan,
     launcher_root: &Path,
     options: &RunOptions,
-    on_accepted: impl FnOnce(),
+    on_accepted: impl FnOnce(bool),
 ) -> Result<RunSummary> {
     use launcher_core::{diagnostic, engine_config, journal, journal_store, resources};
 
@@ -1057,12 +1285,7 @@ pub fn execute(
     }
     let processes = DeploymentProcesses {
         render: plan.render_executable.clone(),
-        launchers: launcher_targets(
-            &plan.launch_mode,
-            &plan.render_executable,
-            Some(&plan.launch_executable),
-            plan.launcher_process_name.as_deref(),
-        ),
+        launchers: plan.official_launchers.clone(),
     };
     let spec = session_spec(plan)?;
     let official_targets = ExecutableTargets::new(&processes.launchers)?;
@@ -1088,6 +1311,25 @@ pub fn execute(
             ensure_processes_stopped(&processes, true)?;
             record.processes = Some(processes.clone());
             resources::check_proxy_link(&deployment, &ops)?;
+            if plan.keep_deployment_on_exit {
+                let engine_files = [&plan.engine_runtime_path, &plan.backup_path];
+                for path in std::iter::once(&plan.runtime_path).chain(
+                    engine_files
+                        .into_iter()
+                        .filter(|_| !plan.engine_path.as_os_str().is_empty()),
+                ) {
+                    match std::fs::symlink_metadata(path) {
+                        Ok(_) => {
+                            return Err(Error::invalid(format!(
+                                "部署文件已存在，已保留：{}",
+                                path.display()
+                            )));
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(Error::io(path, error)),
+                    }
+                }
+            }
             if !plan.engine_path.as_os_str().is_empty() {
                 record.original_hash = launcher_core::path::file_hash_or_none(&plan.engine_path)?;
                 record.original_existed = record.original_hash.is_some();
@@ -1133,9 +1375,10 @@ pub fn execute(
     }
 
     // 有独立官方启动器时，按完整路径核对并复用。平台客户端在部署后调用。
-    if !processes.launchers.is_empty() && !options.skip_launch {
+    let mut official_launch_error = None;
+    if plan.launch_kind == LaunchKind::Official && !options.skip_launch {
         use launcher_core::ops::ProcessProbe;
-        let launch = (|| {
+        let launch: Result<()> = (|| {
             if cancellation.requested() {
                 return Ok(());
             }
@@ -1168,13 +1411,7 @@ pub fn execute(
             Ok(())
         })();
         if let Err(error) = launch {
-            return Err(rollback_error(
-                state,
-                &deployment,
-                &processes,
-                "启动官方启动器",
-                error,
-            ));
+            official_launch_error = Some(error.to_string());
         }
     }
     // 部署四步：任何一步失败都要尽力回滚，避免把游戏留在半部署状态。
@@ -1193,7 +1430,7 @@ pub fn execute(
             .steps
             .push(format!("resources:{}", installed.created.len()));
 
-        // 3) 诊断 INI（`dlssg_sm86.ini` 链接到 %TEMP% 副本）
+        // 3) 诊断 INI（`dlssg_sm86.ini` 链接到本次生成的副本）
         deployment_stage = "部署诊断 INI";
         let identity = journal_store::identity(&plan.render_directory)?;
         let text = plan.settings.render(&identity)?;
@@ -1278,55 +1515,108 @@ pub fn execute(
 
     // 5) 启动 + 会话等待
     // 二游：官方启动器已经在部署前拉起（见上面的 "launcher:" 步骤），这里只等会话。
-    let mut startup_timed_out = false;
+    use launcher_core::session::SessionOutcome;
+    let mut session_outcome = None;
     if options.skip_launch {
         summary.steps.push("launch:skipped".to_owned());
     } else {
-        // Steam/Epic 都要**先部署再让平台拉起**（游戏进程一启动就加载代理 DLL，部署晚了
-        // 注入就错过窗口）；二游走的是"先起官方启动器再部署"那条路。
-        // 启动失败必须把部署撤掉：否则游戏没起来、目录里却留着注入文件。
-        let launched: Result<()> = (|| {
+        let ready = std::cell::Cell::new(Some(on_accepted));
+        let feedback = std::cell::Cell::new(StartupFeedback::Pending);
+        let direct_start = std::cell::Cell::new(false);
+        let report_ready = |manual: bool| {
             if cancellation.requested() {
-                return Ok(());
+                return;
             }
-            if let Some(uri) = plan.launch_uri.as_deref() {
-                launcher_win::open_target(uri)?;
-                summary.launched = true;
-                summary.steps.push("launch:epic".to_owned());
-            } else if processes.launchers.is_empty() {
-                let child = launcher_win::spawn_process(
+            let before = feedback.replace(if manual {
+                StartupFeedback::Manual
+            } else {
+                StartupFeedback::Accepted
+            });
+            if manual || before == StartupFeedback::Manual || direct_start.get() {
+                let (phase, message) = if manual {
+                    (MANUAL_START_PHASE, MANUAL_START_MESSAGE)
+                } else {
+                    ("running", "已核验游戏主进程")
+                };
+                publish_startup_phase(launcher_root, &plan.game_id, phase, message);
+            }
+            if let Some(accept) = ready.take() {
+                accept(manual);
+            }
+        };
+        let mut spec = spec;
+        let mut initial = None;
+        let mut manual = plan.launch_kind == LaunchKind::Manual || official_launch_error.is_some();
+        if let Some(error) = official_launch_error {
+            note(&mut log, &format!("官方启动入口不可用：{error}"));
+        }
+        if !cancellation.requested() && !manual && plan.launch_kind != LaunchKind::Official {
+            let launched = if let Some(uri) = plan.launch_uri.as_deref() {
+                launcher_win::open_target(uri).map(|()| None)
+            } else {
+                let directory = if plan.launch_kind == LaunchKind::Override {
+                    plan.launch_executable
+                        .parent()
+                        .unwrap_or(&plan.game_directory)
+                } else {
+                    &plan.game_directory
+                };
+                launcher_win::spawn_process(
                     &plan.launch_executable,
                     &plan.launch_arguments,
-                    Some(&plan.game_directory),
+                    Some(directory),
                     false,
-                )?;
-                child.forget();
-                summary.launched = true;
-                summary
-                    .steps
-                    .push(format!("launch:{}", process_name(&plan.launch_executable)));
+                )
+                .map(Some)
+            };
+            match launched {
+                Ok(child) => {
+                    summary.launched = true;
+                    summary.steps.push(if plan.launch_uri.is_some() {
+                        "launch:epic".to_owned()
+                    } else {
+                        format!("launch:{}", process_name(&plan.launch_executable))
+                    });
+                    if plan.launch_kind == LaunchKind::Direct {
+                        direct_start.set(true);
+                        publish_startup_phase(
+                            launcher_root,
+                            &plan.game_id,
+                            DIRECT_START_PHASE,
+                            "等待游戏主进程",
+                        );
+                        initial = child.map(|child| (child, std::time::Instant::now()));
+                    }
+                }
+                Err(error) => {
+                    note(&mut log, &format!("自动启动入口不可用：{error}"));
+                    manual = true;
+                }
             }
-            Ok(())
-        })();
-        if let Err(error) = launched {
-            return Err(rollback_error(
-                state,
-                &deployment,
-                &processes,
-                "启动游戏",
-                error,
-            ));
         }
-        if summary.launched && !cancellation.requested() {
-            on_accepted();
+        if manual {
+            spec.tuning.startup_timeout = std::time::Duration::from_secs(120);
+            summary.steps.push("launch:waiting-manual".to_owned());
+            report_ready(true);
+        } else if summary.launched && initial.is_none() {
+            report_ready(false);
         }
 
+        let targets = spec.game_targets.as_ref().expect("运行计划包含渲染路径");
+        let tracker = launcher_win::WinProcessTracker::new(targets.clone());
+        let probe = StartupProbe {
+            tracker: &tracker,
+            targets,
+            initial: std::cell::RefCell::new(initial),
+            report_ready: &report_ready,
+            feedback: &feedback,
+        };
         let mut machine =
             launcher_core::session::SessionMachine::new(spec.clone(), std::time::SystemTime::now());
         let outcome = launcher_core::session::run_session_until(
             &mut machine,
             &spec,
-            &launcher_win::WinProcessProbe,
+            &probe,
             &launcher_win::SystemClock,
             &|duration| std::thread::sleep(duration),
             &|| Ok(cancellation.requested()),
@@ -1337,23 +1627,35 @@ pub fn execute(
                 state.path().display(),
             ))
         })?;
-        startup_timed_out = outcome == launcher_core::session::SessionOutcome::StartupTimedOut;
         note(&mut log, &format!("会话结束：{outcome:?}"));
         summary.steps.push(format!("session:{outcome:?}"));
+        session_outcome = Some(outcome);
     }
 
-    // 6) 恢复 + 残留检查
-    let outcome = restore_deployment(state, &deployment, &processes, true)?;
-    summary.restored = outcome.is_complete();
-    summary
-        .steps
-        .push(format!("restore:{}", outcome.restored.len()));
-    summary.steps.push("verify:clean".to_owned());
-    note(&mut log, "恢复完成，残留检查通过");
+    // 6) 已观察到游戏退出时可保留部署，其他会话结果继续走恢复与残留检查。
+    if plan.keep_deployment_on_exit
+        && matches!(session_outcome, Some(SessionOutcome::GameExited { .. }))
+        && !cancellation.requested()
+    {
+        summary.retained = true;
+        summary.steps.push("restore:retained".to_owned());
+        note(
+            &mut log,
+            &format!("游戏退出后保留部署，恢复记录：{}", state.path().display()),
+        );
+    } else {
+        let outcome = restore_deployment(state, &deployment, &processes, true)?;
+        summary.restored = outcome.is_complete();
+        summary
+            .steps
+            .push(format!("restore:{}", outcome.restored.len()));
+        summary.steps.push("verify:clean".to_owned());
+        note(&mut log, "恢复完成，残留检查通过");
+    }
     if let Some(log) = log.as_ref() {
         summary.steps.push(format!("log:{}", log.path().display()));
     }
-    if startup_timed_out {
+    if session_outcome == Some(SessionOutcome::StartupTimedOut) {
         return Err(Error::unavailable("120 秒内未检测到目标游戏，部署已恢复。"));
     }
     Ok(summary)
@@ -1410,6 +1712,12 @@ mod tests {
 
     fn profile(game: &Path) -> GameProfile {
         let mut profile = GameProfile::new("wuthering", "鸣潮", game.to_path_buf());
+        // This legacy deployment fixture explicitly disables optional SR/RR resources.
+        profile.settings = Some(launcher_core::settings::Settings {
+            super_resolution: launcher_core::settings::SuperResolutionMode::Off,
+            ray_reconstruction: launcher_core::settings::RayReconstructionMode::Off,
+            ..Default::default()
+        });
         // 二游走官方启动器，是 Direct；`GameProfile::new` 的缺省是 Steam（旧档案兼容），
         // 测试里必须写清楚，否则会撞上"Steam 档案缺 AppID"的拒绝。
         profile.launch_mode = "Direct".to_owned();
@@ -1422,6 +1730,141 @@ mod tests {
         profile.render_executable =
             Some(r"Project\Binaries\Win64\Game-Win64-Shipping.exe".to_owned());
         profile
+    }
+
+    #[test]
+    fn repository_build_layout_resolves_payload_and_builtin_configs() {
+        let (sandbox, game, _, mut paths) = fixture("repository-layout");
+        let repo = sandbox.0.join("checkout");
+        write(&repo, "rust/Cargo.toml", b"[workspace]");
+        write(
+            &repo,
+            "启动脚本/scripts/common/LauncherResources.ps1",
+            b"# marker",
+        );
+        write(&repo, "dlssg_sm86.ini", b"[General]");
+        write(&repo, "version.dll", b"proxy");
+        for relative in launcher_core::resources::CORE_REQUIRED {
+            write(&repo, relative, b"payload");
+        }
+        write(
+            &repo,
+            "启动脚本/配置/wuthering/Engine.ini",
+            b"[SystemSettings]",
+        );
+        write(
+            &repo,
+            "启动脚本/配置/虚幻通用分类/UE5/03-性能优先/Engine.ini",
+            b"[SystemSettings]",
+        );
+        for suffix in [
+            "rust/target/release",
+            "rust/target/debug",
+            "rust/target/x86_64-pc-windows-msvc/release",
+        ] {
+            let build = repo.join(suffix);
+            std::fs::create_dir_all(&build).unwrap();
+            assert_eq!(resource_root_of(&build), repo);
+            assert_eq!(configuration_root_of(&build), repo.join("启动脚本"));
+            paths.launcher_root = build.clone();
+            let planned = plan(&profile(&game), &paths).unwrap();
+            assert_eq!(planned.resource_root, repo);
+            assert_eq!(
+                planned.engine_source,
+                repo.join("启动脚本/配置/wuthering/Engine.ini")
+            );
+            assert!(planned.journal_path.starts_with(&build));
+            std::fs::create_dir_all(planned.engine_path.parent().unwrap()).unwrap();
+            assert!(preflight(&planned).is_empty(), "{:?}", preflight(&planned));
+            let mut form = crate::settings_form::SettingsForm::new(Default::default());
+            form.engine_host = "UE5".into();
+            form.set_quality(launcher_core::quality::QualityTier::Tier3);
+            assert_eq!(
+                form.quality_source(&build).unwrap(),
+                repo.join("启动脚本/配置/虚幻通用分类/UE5/03-性能优先/Engine.ini")
+            );
+            form.set_quality(launcher_core::quality::QualityTier::Tier5);
+            form.custom_ini_path = "custom.ini".into();
+            assert_eq!(
+                form.quality_source(&build).unwrap(),
+                build.join("custom.ini")
+            );
+        }
+        let build = repo.join("rust/target/release");
+        write(&build, "version.dll", b"local-but-incomplete");
+        assert_eq!(
+            resource_root_of(&build),
+            build,
+            "do not mix incomplete local resources with the repo"
+        );
+        std::fs::create_dir_all(build.join("bin")).unwrap();
+        assert_eq!(resource_root_of(&build), build.join("bin"));
+        std::fs::create_dir_all(build.join("配置")).unwrap();
+        assert_eq!(configuration_root_of(&build), build);
+        assert_eq!(resource_root_of(&repo), repo);
+    }
+
+    #[test]
+    fn arbitrary_ancestor_or_incomplete_repository_is_not_a_resource_source() {
+        let sandbox = tree("no-repository-guess");
+        write(&sandbox.0, "dlssg_sm86.ini", b"config");
+        let build = sandbox.0.join("rust/target/release");
+        std::fs::create_dir_all(&build).unwrap();
+        assert_eq!(resource_root_of(&build), build);
+        write(&sandbox.0, "rust/Cargo.toml", b"[workspace]");
+        assert_eq!(resource_root_of(&build), build);
+        write(
+            &sandbox.0,
+            "启动脚本/scripts/common/LauncherResources.ps1",
+            b"# marker",
+        );
+        let other = sandbox.0.join("downloads/release");
+        assert_eq!(resource_root_of(&other), other);
+        let moved = sandbox.0.join("portable");
+        assert_eq!(resource_root_of(&moved), moved);
+    }
+
+    #[test]
+    fn wuthering_stop_includes_versioned_official_launcher_processes() {
+        let sandbox = tree("wuthering-stop-targets");
+        write(&sandbox.0, "launcher.exe", b"bootstrap");
+        write(&sandbox.0, "3.1.0.1/launcher_main.exe", b"ui");
+        write(&sandbox.0, "3.1.0.1/launcher.exe", b"worker");
+        write(&sandbox.0, "3.1.0.1/launcher_updater.exe", b"updater");
+        write(&sandbox.0, "unrelated/launcher_main.exe", b"other");
+        let bootstrap = sandbox.0.join("launcher.exe");
+        let render = sandbox.0.join("Game.exe");
+        let targets = launcher_targets("Direct", &render, Some(&bootstrap), Some("launcher.exe"));
+        assert_eq!(targets.len(), 4);
+        assert!(targets.contains(&sandbox.0.join("3.1.0.1/launcher_main.exe")));
+        assert!(!targets.contains(&sandbox.0.join("unrelated/launcher_main.exe")));
+        assert!(
+            launcher_targets("Steam", &render, Some(&bootstrap), Some("launcher.exe")).is_empty()
+        );
+        assert!(
+            launcher_targets("Epic", &render, Some(&bootstrap), Some("launcher.exe")).is_empty()
+        );
+    }
+
+    #[test]
+    fn keeping_deployment_plans_files_outside_temp() {
+        let (_sandbox, game, root, paths) = fixture("keep-deployment-paths");
+        let mut profile = profile(&game);
+        let automatic = plan(&profile, &paths).unwrap();
+        assert!(!automatic.keep_deployment_on_exit);
+        assert_eq!(
+            automatic.backup_path.parent(),
+            Some(paths.temp_directory.as_path())
+        );
+
+        profile.keep_deployment_on_exit = true;
+        let retained = plan(&profile, &paths).unwrap();
+        let state = root.join(".state/wuthering");
+        assert!(retained.keep_deployment_on_exit);
+        assert_eq!(retained.runtime_path.parent(), Some(state.as_path()));
+        assert_eq!(retained.engine_runtime_path.parent(), Some(state.as_path()));
+        assert_eq!(retained.backup_path.parent(), retained.engine_path.parent());
+        assert!(!state.exists(), "规划时不能写入状态目录");
     }
 
     #[test]
@@ -1461,6 +1904,38 @@ mod tests {
         }
         assert_eq!(preflight(&plan).len(), 2);
         plan.settings.super_resolution = SuperResolutionMode::Off;
+        assert!(preflight(&plan).is_empty());
+    }
+
+    #[test]
+    fn preflight_uses_custom_rr_configuration_even_with_fg_off() {
+        use launcher_core::resources;
+        let (_sandbox, game, root, paths) = fixture("preflight-rr043");
+        let mut profile = profile(&game);
+        profile.config_dir = None;
+        let bin = root.join("bin");
+        write(&bin, "version.dll", b"proxy");
+        for relative in resources::CORE_REQUIRED {
+            write(&bin, relative, b"base");
+        }
+        let mut plan = plan(&profile, &paths).unwrap();
+        plan.settings.custom_ini =
+            Some("[General]\nEnabled=0\n[RayReconstruction]\nMode=Mixed\n".into());
+        assert_eq!(preflight(&plan).len(), 2);
+        for relative in resources::ray_reconstruction_required() {
+            write(&bin, relative, b"rr");
+        }
+        assert!(preflight(&plan).is_empty());
+        plan.settings.custom_ini = Some("[RayReconstruction]\nMode=typo\n".into());
+        assert!(
+            preflight(&plan)
+                .iter()
+                .any(|s| s.contains("自定义组件配置无效"))
+        );
+        plan.settings.custom_ini = Some("[RayReconstruction]\nMode=Off\n".into());
+        for relative in resources::ray_reconstruction_required() {
+            std::fs::remove_file(bin.join(relative)).unwrap();
+        }
         assert!(preflight(&plan).is_empty());
     }
 
@@ -1532,6 +2007,44 @@ mod tests {
     }
 
     #[test]
+    fn wuthering_uses_the_saved_grace_after_each_exit() {
+        use launcher_core::session::{RunningSet, SessionMachine, SessionOutcome};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let (_sandbox, game, root, paths) = fixture("wuthering-restart-grace");
+        let mut profile = profile(&game);
+        let mut form = crate::settings_form::SettingsForm::from_profile(
+            crate::settings_form::SettingsView::Advanced,
+            &profile,
+            None,
+        );
+        form.wuthering_restart_grace_seconds = Some(25);
+        form.apply_to_profile(&mut profile, &root).unwrap();
+        let spec = session_spec(&plan(&profile, &paths).unwrap()).unwrap();
+        assert!(spec.tuning.startup_timeout.is_zero());
+        let mut session = SessionMachine::new(spec, UNIX_EPOCH);
+        let mut observe = |game_count, seconds| {
+            session.update(
+                RunningSet {
+                    game_count,
+                    launcher_running: false,
+                },
+                UNIX_EPOCH + Duration::from_secs(seconds),
+            )
+        };
+        assert!(observe(1, 1).is_none());
+        assert!(observe(0, 2).is_none());
+        assert!(observe(0, 13).is_none());
+        assert!(observe(1, 26).is_none());
+        assert!(observe(0, 30).is_none());
+        assert!(observe(0, 54).is_none());
+        assert_eq!(
+            observe(0, 55),
+            Some(SessionOutcome::GameExited { restarts: 1 })
+        );
+    }
+
+    #[test]
     fn restore_finishes_at_the_legacy_record_path() {
         use launcher_core::journal_store;
 
@@ -1553,7 +2066,7 @@ mod tests {
                 dry_run: true,
                 ..RunOptions::default()
             },
-            || panic!("预览不得确认接管"),
+            |_| panic!("预览不得确认接管"),
         )
         .expect("预览旧根记录");
         assert!(
@@ -1682,11 +2195,11 @@ mod tests {
             vec!["-applaunch".to_owned(), "4115450".to_owned()],
             "Steam 的启动参数只能由 AppID 得出"
         );
-        assert_eq!(planned.launcher_process_name.as_deref(), Some("steam.exe"));
+        assert!(planned.official_launchers.is_empty());
     }
 
     #[test]
-    fn steam_profiles_without_an_app_id_are_refused() {
+    fn steam_profiles_without_an_app_id_wait_for_manual_launch() {
         let (sandbox, game, _root, paths) = fixture("steam-no-appid");
         write(&sandbox.0, "Steam.exe", b"MZ");
         let executable = sandbox.0.join("Steam.exe");
@@ -1694,8 +2207,10 @@ mod tests {
         steam.launch_mode = "Steam".to_owned();
         steam.launch_executable = Some(executable.display().to_string());
 
-        let error = plan(&steam, &paths).expect_err("缺 AppID 必须拒绝，不能直接起 EXE");
-        assert!(error.to_string().contains("AppID"), "{error}");
+        let planned = plan(&steam, &paths).unwrap();
+        assert_eq!(planned.launch_kind, LaunchKind::Manual);
+        assert!(planned.launch_executable.as_os_str().is_empty());
+        assert!(planned.official_launchers.is_empty());
     }
 
     #[test]
@@ -1710,25 +2225,152 @@ mod tests {
             planned.launch_uri.as_deref(),
             Some("com.epicgames.launcher://apps/Sakura?action=launch&silent=true")
         );
-        assert_eq!(
-            planned.launch_executable, planned.render_executable,
-            "Epic 没有单独的启动 EXE"
-        );
+        assert!(planned.launch_executable.as_os_str().is_empty());
         assert!(
-            planned.launcher_process_name.is_none(),
+            planned.official_launchers.is_empty(),
             "不能把 Epic 启动器当成游戏进程"
         );
         assert!(planned.launch_arguments.is_empty());
     }
 
     #[test]
-    fn epic_profiles_without_an_app_name_are_refused() {
+    fn epic_profiles_without_an_app_name_wait_for_manual_launch() {
         let (_sandbox, game, _root, paths) = fixture("epic-no-name");
         let mut epic = profile(&game);
         epic.launch_mode = "Epic".to_owned();
 
-        let error = plan(&epic, &paths).expect_err("缺 AppName 必须拒绝");
-        assert!(error.to_string().contains("AppName"), "{error}");
+        let planned = plan(&epic, &paths).unwrap();
+        assert_eq!(planned.launch_kind, LaunchKind::Manual);
+        assert!(planned.launch_uri.is_none());
+    }
+
+    #[test]
+    fn launch_override_precedes_platform_and_leaves_the_original_entry_intact() {
+        let (sandbox, game, _root, paths) = fixture("entry-override");
+        let mut profile = profile(&game);
+        profile.launch_mode = "Steam".to_owned();
+        profile.app_id = Some("42".to_owned());
+        let steam = sandbox.0.join("Steam.exe");
+        let custom = sandbox.0.join("My launcher.exe");
+        std::fs::write(&steam, b"MZ").unwrap();
+        std::fs::write(&custom, b"MZ").unwrap();
+        profile.launch_executable = Some(steam.display().to_string());
+        profile.launch_override = Some(custom.display().to_string());
+        let override_plan = plan(&profile, &paths).unwrap();
+        assert_eq!(override_plan.launch_kind, LaunchKind::Override);
+        assert_eq!(override_plan.launch_executable, custom);
+        assert!(override_plan.launch_arguments.is_empty());
+        assert!(override_plan.official_launchers.is_empty());
+
+        std::fs::remove_file(&custom).unwrap();
+        let automatic = plan(&profile, &paths).unwrap();
+        assert_eq!(automatic.launch_kind, LaunchKind::Platform);
+        assert_eq!(automatic.launch_executable, steam);
+        assert_eq!(automatic.launch_arguments, ["-applaunch", "42"]);
+    }
+
+    #[test]
+    fn legacy_direct_and_builtin_official_entry_are_resolved_separately() {
+        let (_sandbox, game, _root, paths) = fixture("official-entry");
+        let mut detected = profile(&game);
+        detected.id = "fixture".to_owned();
+        detected.deploy_engine_ini = false;
+        detected.launch_mode = "Direct".to_owned();
+        let direct = plan(&detected, &paths).unwrap();
+        assert_eq!(direct.launch_kind, LaunchKind::Direct);
+        assert_eq!(direct.launch_executable, direct.render_executable);
+        assert!(direct.official_launchers.is_empty());
+
+        detected.id = "nte".to_owned();
+        std::fs::write(game.join("NTELauncher.exe"), b"MZ").unwrap();
+        let nte = plan(&detected, &paths).unwrap();
+        assert_eq!(nte.launch_kind, LaunchKind::Official);
+        assert_eq!(
+            nte.official_launchers,
+            [
+                game.join("NTELauncher.exe"),
+                game.join(r"NTELauncher\NTEGame.exe"),
+            ]
+        );
+    }
+
+    #[test]
+    fn short_lived_direct_child_waits_for_the_next_verified_process() {
+        use launcher_core::ops::ProcessProbe;
+        use launcher_core::session::{SessionMachine, SessionOutcome, observe};
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant, SystemTime};
+
+        let (_sandbox, game, _root, paths) = fixture("direct-handoff");
+        let exe = game.join("HandoffFixture.exe");
+        let system = std::env::var_os("SystemRoot").unwrap();
+        std::fs::copy(PathBuf::from(system).join(r"System32\cmd.exe"), &exe).unwrap();
+        let mut profile = profile(&game);
+        profile.id = "fixture".to_owned();
+        profile.deploy_engine_ini = false;
+        profile.launch_mode = "Direct".to_owned();
+        profile.render_executable = Some("HandoffFixture.exe".to_owned());
+        let plan = plan(&profile, &paths).unwrap();
+        let spec = session_spec(&plan).unwrap();
+        let tracker = launcher_win::WinProcessTracker::new(spec.game_targets.clone().unwrap());
+        let feedback = std::cell::Cell::new(StartupFeedback::Pending);
+        let report_ready = |manual| {
+            feedback.set(if manual {
+                StartupFeedback::Manual
+            } else {
+                StartupFeedback::Accepted
+            })
+        };
+        let child = launcher_win::spawn_process(
+            &exe,
+            &["/d".into(), "/c".into(), "exit 0".into()],
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(child.wait(Duration::from_secs(5)), Some(0));
+        let probe = StartupProbe {
+            tracker: &tracker,
+            targets: spec.game_targets.as_ref().unwrap(),
+            initial: std::cell::RefCell::new(Some((child, Instant::now()))),
+            report_ready: &report_ready,
+            feedback: &feedback,
+        };
+        let start = SystemTime::now();
+        let mut machine = SessionMachine::new(spec.clone(), start);
+        let waiting = observe(&probe.list().unwrap(), &spec).unwrap();
+        assert_eq!(waiting.game_count, 0);
+        assert!(feedback.get() == StartupFeedback::Manual);
+        assert_eq!(machine.update(waiting, start), None);
+
+        let mut game_child = Command::new(&exe)
+            .args(["/d", "/c", "set /p input= & exit 0"])
+            .creation_flags(0x0800_0000)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let running = observe(&probe.list().unwrap(), &spec).unwrap();
+        assert_eq!(running.game_count, 1);
+        assert!(feedback.get() == StartupFeedback::Accepted);
+        assert_eq!(
+            machine.update(running, start + Duration::from_secs(5)),
+            None
+        );
+        assert!(game_child.wait().unwrap().success());
+        assert_eq!(
+            machine.update(
+                observe(&probe.list().unwrap(), &spec).unwrap(),
+                start + Duration::from_secs(6)
+            ),
+            Some(SessionOutcome::GameExited { restarts: 0 })
+        );
+        let mut never_started = SessionMachine::new(spec, start);
+        assert_eq!(
+            never_started.update(waiting, start + Duration::from_secs(120)),
+            Some(SessionOutcome::StartupTimedOut)
+        );
     }
 
     #[test]

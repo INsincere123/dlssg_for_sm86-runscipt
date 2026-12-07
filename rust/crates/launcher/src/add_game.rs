@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use launcher_core::discovery::{DiscoveryOutcome, RendererCandidate, trusted_renderer};
 use launcher_core::preferences::GameProfile;
 
+use crate::scan::{self, InstalledGame, RendererReview};
+
 /// 引擎宿主三选一（PARITY 决策 3.6：声明而非自动识别）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HostChoice {
@@ -45,6 +47,7 @@ impl HostChoice {
 /// 添加游戏对话框的状态。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AddGameState {
+    pub installed: Option<InstalledGame>,
     /// 用户填写的游戏目录。
     pub directory: String,
     pub host: HostChoice,
@@ -62,16 +65,27 @@ impl AddGameState {
         Self::default()
     }
 
-    /// 预先填好目录（扫描结果里「需要确认」那一项用）。
-    pub fn prefilled(directory: &Path) -> Self {
+    pub fn from_installed(installed: InstalledGame) -> Self {
         Self {
-            directory: directory.display().to_string(),
-            message: if directory.is_dir() {
-                "目录已填好，点「扫描」找渲染程序".to_owned()
-            } else {
-                "目录不存在".to_owned()
-            },
+            directory: installed.directory().display().to_string(),
+            installed: Some(installed),
             ..Self::default()
+        }
+    }
+
+    pub fn clear_review(&mut self) {
+        self.candidates.clear();
+        self.selected = None;
+        self.trusted = false;
+        self.message.clear();
+    }
+
+    pub fn apply_review(&mut self, review: RendererReview) {
+        self.clear_review();
+        match review {
+            Ok(outcome) if outcome.cancelled => self.message = "已取消扫描目录。".to_owned(),
+            Ok(outcome) => self.apply_scan(outcome),
+            Err(error) => self.message = format!("扫描失败：{error}"),
         }
     }
 
@@ -113,12 +127,26 @@ impl AddGameState {
         self.selected.and_then(|index| self.candidates.get(index))
     }
 
-    /// 确认添加：需要目录可用且已选中候选；`None` 表示还不能确定。
-    pub fn confirm(&self) -> Option<GameProfile> {
-        if !self.directory_ok() {
-            return None;
+    pub fn can_confirm(&self) -> bool {
+        matches!(self.installed.as_ref(), Some(InstalledGame::Builtin { .. }))
+            || self.selected_candidate().is_some()
+    }
+
+    pub fn confirm(&self, launcher_root: &Path) -> Result<GameProfile, String> {
+        if let Some(InstalledGame::Builtin { located, .. }) = &self.installed {
+            return scan::profile_from_builtin(launcher_root, located);
         }
-        let candidate = self.selected_candidate()?;
+        if !self.directory_ok() {
+            return Err("游戏目录不可用。".to_owned());
+        }
+        let candidate = self
+            .selected_candidate()
+            .ok_or_else(|| "请选择渲染程序。".to_owned())?;
+        if let Some(InstalledGame::Platform(game)) = &self.installed {
+            let mut profile = scan::profile_from_platform(game, candidate)?;
+            profile.engine_host = self.host.as_text().to_owned();
+            return Ok(profile);
+        }
         let directory = PathBuf::from(self.directory.trim());
         let name = directory
             .file_name()
@@ -129,18 +157,13 @@ impl AddGameState {
         // 重启自己，注入窗口就错过了，代理 DLL 根本等不到真正在跑的那个进程。
         let id = launcher_core::direct::new_direct_id(&candidate.path.to_string_lossy());
         // 选中的渲染程序必须写进偏好，否则引擎无法定位（曾漏掉导致计划阶段失败）。
-        let relative = candidate
-            .path
-            .strip_prefix(&directory)
-            .map(|value| value.to_string_lossy().replace('/', "\\"))
-            .ok()
-            .unwrap_or_else(|| candidate.relative.clone());
+        let relative = scan::renderer_relative(&directory, candidate)?;
         let mut profile = GameProfile::new(&id, &name, directory);
         profile.launch_mode = "Direct".to_owned();
         profile.engine_host = self.host.as_text().to_owned();
         profile.render_executable = Some(relative);
         apply_platform_launch(&mut profile);
-        Some(profile)
+        Ok(profile)
     }
 }
 
@@ -163,16 +186,14 @@ fn apply_steam_launch(profile: &mut GameProfile) -> bool {
     let Some(install) = launcher_core::steam::install_of_directory(&profile.directory) else {
         return false;
     };
-    let Some(executable) = launcher_core::steam::steam_executable_for(&install.steamapps) else {
-        return false;
-    };
     let Ok(arguments) = launcher_core::steam::launch_arguments(&install.app_id) else {
         return false;
     };
     profile.launch_mode = "Steam".to_owned();
     profile.app_id = Some(install.app_id);
     profile.launch_arguments = Some(arguments);
-    profile.launch_executable = Some(executable.display().to_string());
+    profile.launch_executable = launcher_core::steam::steam_executable_for(&install.steamapps)
+        .map(|executable| executable.display().to_string());
     profile.launcher_process_name = Some("steam.exe".to_owned());
     true
 }
@@ -221,6 +242,14 @@ mod tests {
         (state, directory)
     }
 
+    fn candidate_in(directory: &Path, relative: &str, score: i32) -> RendererCandidate {
+        let mut entry = candidate(relative, score);
+        entry.path = directory.join(relative);
+        std::fs::create_dir_all(entry.path.parent().unwrap()).unwrap();
+        std::fs::write(&entry.path, b"MZ").unwrap();
+        entry
+    }
+
     #[test]
     fn only_a_trusted_candidate_is_pre_selected() {
         let (mut state, _directory) = state_with_dir("trusted");
@@ -248,18 +277,19 @@ mod tests {
         state.apply_scan(outcome(Vec::new()));
         assert!(state.candidates.is_empty());
         assert!(state.message.contains("没有找到"));
-        assert!(state.confirm().is_none());
+        assert!(state.confirm(Path::new(".")).is_err());
     }
 
     #[test]
     fn confirm_builds_a_direct_profile_with_the_declared_host() {
         let (mut state, directory) = state_with_dir("confirm");
-        state.apply_scan(outcome(vec![candidate(
+        state.apply_scan(outcome(vec![candidate_in(
+            &directory,
             "Binaries/Win64/Game-Win64-Shipping.exe",
             140,
         )]));
         state.host = HostChoice::Ue5;
-        let profile = state.confirm().expect("应能确认");
+        let profile = state.confirm(Path::new(".")).expect("应能确认");
         assert_eq!(profile.launch_mode, "Direct");
         assert_eq!(profile.engine_host, "UE5");
         assert_eq!(profile.directory, directory);
@@ -278,18 +308,18 @@ mod tests {
     fn confirm_requires_directory_and_selection() {
         let mut state = AddGameState::new();
         state.apply_scan(outcome(vec![candidate("Game.exe", 60)]));
-        assert!(state.confirm().is_none(), "目录为空不能确认");
+        assert!(state.confirm(Path::new(".")).is_err(), "目录为空不能确认");
 
-        let (mut good, _directory) = state_with_dir("no-selection");
+        let (mut good, directory) = state_with_dir("no-selection");
         good.apply_scan(outcome(vec![
             candidate("A.exe", 60),
-            candidate("B.exe", 60),
+            candidate_in(&directory, "B.exe", 60),
         ]));
         assert_eq!(good.selected, None);
-        assert!(good.confirm().is_none(), "未选候选不能确认");
+        assert!(good.confirm(Path::new(".")).is_err(), "未选候选不能确认");
 
         good.select(1);
-        assert!(good.confirm().is_some(), "手动选中后可以确认");
+        assert!(good.confirm(Path::new(".")).is_ok(), "手动选中后可以确认");
     }
 
     #[test]
@@ -353,7 +383,7 @@ mod tests {
             reasons: vec!["测试".to_owned()],
         }]));
 
-        let profile = state.confirm().expect("应能确认");
+        let profile = state.confirm(Path::new(".")).expect("应能确认");
         assert_eq!(
             profile.launch_mode, "Steam",
             "Steam 库里的游戏要按 Steam 启动"

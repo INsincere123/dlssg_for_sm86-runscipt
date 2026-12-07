@@ -1,331 +1,264 @@
-//! 平台扫描：注册表与平台清单 → 已安装游戏 → 确认渲染 EXE → 可直接添加的配置。
-//!
-//! 用户口径（2026-11-23）：**只扫平台，不翻全盘**；能唯一确认渲染程序的直接加进来，
-//! 少让用户点。所以顺序是：
-//!
-//! 1. 内置定位（鸣潮 / 异环）：注册表卸载项 + 已知相对路径，命中即用模板
-//! 2. 内置游戏的浅层兜底：真机鸣潮的卸载项只有启动器（`C:\Program Files\Wuthering Waves`），
-//!    游戏本体在 `C:\Games\Wuthering Waves Game`——平台记录里没有这一行。于是按"目录名对上
-//!    模板里的文件夹名 + 那个目录里真的有渲染 EXE"在固定磁盘前几层再找一遍（有上限、
-//!    跳过系统目录）；找到多个就报歧义，绝不替用户挑
-//! 3. Steam：每个库的 `appmanifest_*.acf`（AppID / 名称 / installdir）
-//! 4. GOG：注册表逐游戏子键
-//! 5. Epic：`LauncherInstalled.dat` + `.item` 里的显示名
-//!
-//! 对平台给出的每个目录，再用 `discovery` 打分找渲染 EXE：**唯一可信（≥60 分且领先）**
-//! 就直接成为可添加的配置，否则进"需要确认"，绝不在多个候选里随便挑一个。
-//!
-//! 已经在偏好里的游戏（按 ID 或目录）直接跳过，不重复添加。
+//! Installed-game discovery and on-demand renderer confirmation.
 
 use std::path::{Path, PathBuf};
 
 use launcher_core::builtin::{self, Located};
-use launcher_core::discovery::{self, DiscoveryLimits};
+use launcher_core::discovery::{self, DiscoveryLimits, DiscoveryOutcome, RendererCandidate};
 use launcher_core::platform::{self, FoundGame};
 use launcher_core::preferences::GameProfile;
 
-/// 单个游戏的扫描预算：只在一个游戏目录里找，不需要全盘的 12000。
-const LIMITS: DiscoveryLimits = DiscoveryLimits {
+/// Platform games need a smaller budget than a manually chosen directory.
+const PLATFORM_LIMITS: DiscoveryLimits = DiscoveryLimits {
     max_directories: 4_000,
     max_depth: 10,
 };
 
-/// 内置游戏浅层查找的预算：真机（C/D/E 三个固定磁盘）只读到 317 个目录、16 毫秒左右；
-/// 上限只是防止别人的机器上目录特别多时把扫描拖住。
 const SEARCH_LIMITS: builtin::SearchLimits = builtin::SearchLimits {
     max_depth: 3,
     max_directories: 4_000,
 };
 
-/// 可以直接添加的游戏。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReadyGame {
-    pub profile: GameProfile,
-    /// 来源说明（平台名/注册表），写进提示。
-    pub source: String,
+pub enum InstalledGame {
+    Builtin {
+        located: Located,
+        needs_choice: bool,
+    },
+    Platform(FoundGame),
 }
 
-/// 找到了目录但渲染 EXE 不唯一。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AmbiguousGame {
-    pub name: String,
-    pub directory: PathBuf,
-    pub source: String,
-    pub reason: String,
-}
-
-/// 一次扫描的结论。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ScanResult {
-    pub ready: Vec<ReadyGame>,
-    pub ambiguous: Vec<AmbiguousGame>,
-    /// 平台层面的说明（读了哪些来源、有哪些跳过）。
-    pub notes: Vec<String>,
-}
-
-impl ScanResult {
-    pub fn summary(&self) -> String {
-        let mut text = format!(
-            "扫描完成：可添加 {} 个，需要确认 {} 个",
-            self.ready.len(),
-            self.ambiguous.len()
-        );
-        if !self.notes.is_empty() {
-            text.push_str(&format!("（{}）", self.notes.join("；")));
+impl InstalledGame {
+    fn id(&self) -> String {
+        match self {
+            Self::Builtin { located, .. } => located.game.id.to_owned(),
+            Self::Platform(game) => profile_id(game),
         }
-        text
+    }
+
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Builtin { located, .. } => located.game.name,
+            Self::Platform(game) => &game.name,
+        }
+    }
+
+    pub fn directory(&self) -> &Path {
+        match self {
+            Self::Builtin { located, .. } => &located.directory,
+            Self::Platform(game) => &game.directory,
+        }
+    }
+
+    pub fn source(&self) -> &str {
+        match self {
+            Self::Builtin { located, .. } => &located.source,
+            Self::Platform(game) => &game.source,
+        }
     }
 }
 
-fn same_directory(left: &Path, right: &Path) -> bool {
-    let key = |path: &Path| {
-        path.to_string_lossy()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_lowercase()
-    };
-    key(left) == key(right)
+pub type RendererReview = Result<DiscoveryOutcome, String>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogEntry {
+    pub game: InstalledGame,
+    pub review: Option<RendererReview>,
+    pub note: Option<String>,
 }
 
-/// 扫描全部来源。
-pub fn scan(launcher_root: &Path, existing: &[(String, PathBuf)]) -> ScanResult {
-    let mut result = ScanResult::default();
-    let known = |id: &str, directory: &Path| -> bool {
-        existing.iter().any(|(existing_id, existing_dir)| {
-            existing_id == id || same_directory(existing_dir, directory)
-        })
-    };
+impl CatalogEntry {
+    pub fn new(game: InstalledGame) -> Self {
+        Self {
+            game,
+            review: None,
+            note: None,
+        }
+    }
+}
 
-    // 1) 内置定位：注册表卸载项；注册表只登记启动器时，再按目录名浅层找一遍
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Catalog {
+    pub entries: Vec<CatalogEntry>,
+    pub notes: Vec<String>,
+}
+
+fn directory_key(path: &Path) -> Option<String> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    launcher_core::path::normalize(&path.to_string_lossy()).ok()
+}
+
+pub fn same_directory(left: &Path, right: &Path) -> bool {
+    directory_key(left).is_some_and(|key| directory_key(right).as_ref() == Some(&key))
+}
+
+fn is_known(game: &InstalledGame, existing: &[(String, PathBuf)]) -> bool {
+    let id = game.id();
+    existing.iter().any(|(existing_id, directory)| {
+        existing_id == &id || same_directory(directory, game.directory())
+    })
+}
+
+fn append_platform_games(
+    catalog: &mut Catalog,
+    found: Vec<FoundGame>,
+    existing: &[(String, PathBuf)],
+) {
+    for game in platform::deduplicate(found)
+        .into_iter()
+        .map(InstalledGame::Platform)
+    {
+        if !is_known(&game, existing)
+            && !catalog
+                .entries
+                .iter()
+                .any(|entry| same_directory(entry.game.directory(), game.directory()))
+        {
+            catalog.entries.push(CatalogEntry::new(game));
+        }
+    }
+}
+
+/// Only read platform installation records and locate built-in templates.
+pub fn discover(existing: &[(String, PathBuf)], cancel: &dyn Fn() -> bool) -> Catalog {
+    let mut catalog = Catalog::default();
     let entries = launcher_win::registry::uninstall_entries();
     let mut located = builtin::locate(&entries);
     let drives = launcher_win::drives::fixed_drive_roots();
     for game in builtin::known_games() {
-        if located.iter().any(|item| item.game.id == game.id) {
+        if cancel() {
+            return catalog;
+        }
+        if existing.iter().any(|(id, _)| id == game.id) {
+            continue;
+        }
+        if let Some(index) = located.iter().position(|item| item.game.id == game.id) {
+            let game = InstalledGame::Builtin {
+                located: located.remove(index),
+                needs_choice: false,
+            };
+            if !is_known(&game, existing) {
+                catalog.entries.push(CatalogEntry::new(game));
+            }
             continue;
         }
         let entry = entries
             .iter()
             .find(|entry| builtin::entry_matches(game, entry));
         let outcome = builtin::search_game_directory(game, &drives, SEARCH_LIMITS);
-        if let Some(directory) = outcome.unique_directory() {
-            located.push(Located {
-                game,
-                directory: directory.to_path_buf(),
-                launcher: builtin::launcher_path(game, entry, directory),
-                source: "浅层查找：目录名 + 渲染程序核对".to_owned(),
-            });
+        if !outcome.directories.is_empty() {
+            let needs_choice = outcome.directories.len() > 1 || outcome.truncated;
+            for directory in outcome.directories {
+                let game = InstalledGame::Builtin {
+                    located: Located {
+                        game,
+                        launcher: builtin::launcher_path(game, entry, &directory),
+                        directory,
+                        source: "浅层查找：目录名 + 渲染程序核对".to_owned(),
+                    },
+                    needs_choice,
+                };
+                if !is_known(&game, existing) {
+                    let mut row = CatalogEntry::new(game);
+                    if needs_choice {
+                        row.note = Some("请确认实际使用的安装目录".to_owned());
+                    }
+                    catalog.entries.push(row);
+                }
+            }
             continue;
         }
-        if outcome.directories.len() > 1 {
-            result.ambiguous.push(AmbiguousGame {
-                name: game.name.to_owned(),
-                directory: outcome.directories[0].clone(),
-                source: "浅层查找".to_owned(),
-                reason: format!(
-                    "找到 {} 个同名游戏目录，需要手动确认用哪个：{}",
-                    outcome.directories.len(),
-                    outcome
-                        .directories
-                        .iter()
-                        .map(|path| path.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join("；")
-                ),
-            });
-            continue;
-        }
-        // 没找到：把现状写清楚，让用户手动「添加游戏」。
-        let mut note = if entry.is_some() {
-            format!(
-                "注册表里的「{}」没给出能核对通过的安装目录（多半只登记了启动器）；浅层查找也没找到 {}，需要手动「添加游戏」",
-                game.name, game.render_executable
-            )
-        } else {
-            format!(
-                "没在注册表里认出「{}」的安装目录，需要的话手动「添加游戏」",
-                game.name
-            )
-        };
+        let mut note = format!("未找到「{}」的安装目录，可手动添加", game.name);
         if let Some(rejected) = outcome.rejected.first() {
             note.push_str(&format!("；同名目录里没有渲染程序：{}", rejected.display()));
         }
         if outcome.truncated {
-            note.push_str("；浅层查找达到目录上限，可能没找全");
+            note.push_str("；浅层查找达到目录上限");
         }
-        result.notes.push(note);
-    }
-    for item in located {
-        // 同目录的旧记录（例如以前以 direct-… 加过的鸣潮）也算已存在，避免加出两份。
-        let duplicate = existing.iter().any(|(existing_id, existing_dir)| {
-            existing_id == item.game.id || same_directory(existing_dir, &item.directory)
-        });
-        if duplicate {
-            continue;
-        }
-        match profile_from_builtin(launcher_root, &item) {
-            Ok(profile) => result.ready.push(ReadyGame {
-                profile,
-                source: item.source.clone(),
-            }),
-            Err(reason) => result.ambiguous.push(AmbiguousGame {
-                name: item.game.name.to_owned(),
-                directory: item.directory.clone(),
-                source: item.source.clone(),
-                reason,
-            }),
-        }
+        catalog.notes.push(note);
     }
 
-    // 2) 平台清单
-    let mut found: Vec<FoundGame> = Vec::new();
-    let mut steam_libraries = 0usize;
-    for steamapps in launcher_win::registry::steam_library_steamapps() {
-        steam_libraries += 1;
+    let libraries = launcher_win::registry::steam_library_steamapps();
+    if libraries.is_empty() {
+        catalog.notes.push("没读到 Steam 库位置".to_owned());
+    }
+    let mut found = Vec::new();
+    for steamapps in libraries {
+        if cancel() {
+            return catalog;
+        }
         found.extend(platform::steam_games(&steamapps));
     }
-    if steam_libraries == 0 {
-        result.notes.push("没读到 Steam 库位置".to_owned());
+    if cancel() {
+        return catalog;
     }
     let gog = launcher_win::registry::gog_games();
     if gog.is_empty() {
-        result.notes.push("没有 GOG 记录".to_owned());
+        catalog.notes.push("没有 GOG 记录".to_owned());
     }
     found.extend(platform::gog_games(&gog));
     let epic = launcher_win::registry::epic_games();
     if epic.is_empty() {
-        result.notes.push("没有 Epic 记录".to_owned());
+        catalog.notes.push("没有 Epic 记录".to_owned());
     }
     found.extend(platform::epic_games(&epic));
-
-    let found = platform::deduplicate(found);
-    if found.is_empty() {
-        result.notes.push("平台清单里没有已安装的游戏".to_owned());
-    }
-
-    // 3) 逐个确认渲染 EXE
-    for game in found {
-        if known("", &game.directory) {
-            continue;
-        }
-        let id = profile_id(&game);
-        if known(&id, &game.directory) {
-            continue;
-        }
-        match discovery::renderer_candidates(&game.directory, None, LIMITS, &|| false) {
-            Ok(outcome) => match discovery::trusted_renderer(&outcome.candidates) {
-                Some(candidate) => {
-                    // 只有"看得出是虚幻打包结构"或"游戏自带 DLSS-G 组件"才自动加：
-                    // 其它（Unity / 老引擎）加进来也用不上帧生成，交给用户确认。
-                    let evidence = auto_add_evidence(candidate);
-                    if evidence.is_none() {
-                        result.ambiguous.push(AmbiguousGame {
-                            name: game.name.clone(),
-                            directory: game.directory.clone(),
-                            source: game.source.clone(),
-                            reason: "没看到虚幻打包结构或自带 DLSS-G 组件".to_owned(),
-                        });
-                        continue;
-                    }
-                    let relative = candidate
-                        .path
-                        .strip_prefix(&game.directory)
-                        .map(|path| path.to_string_lossy().replace('/', "\\"))
-                        .unwrap_or_else(|_| candidate.relative.clone());
-                    let mut profile = GameProfile::new(&id, &game.name, game.directory.clone());
-                    profile.launch_mode = game.launch_mode.clone();
-                    profile.render_executable = Some(relative);
-                    profile.proxy_index =
-                        crate::settings_form::SettingsForm::recommended_proxy(&id, &game.directory);
-                    if let Some(app_id) = game.app_id.clone() {
-                        let Ok(arguments) = launcher_core::steam::launch_arguments(&app_id) else {
-                            continue;
-                        };
-                        // Steam 游戏必须用 steam.exe 启动；直接用游戏 EXE 会绕开 Steam
-                        // （Steamworks 游戏还会让 Steam 重启自己，注入窗口直接错过）。
-                        // 找不到 Steam.exe 时不要生成一条"写着 Steam 却直接起 EXE"的档案。
-                        let Some(executable) = platform_launcher(&game.directory) else {
-                            result.ambiguous.push(AmbiguousGame {
-                                name: game.name.clone(),
-                                directory: game.directory.clone(),
-                                source: game.source.clone(),
-                                reason: "是 Steam 游戏，但找不到 Steam.exe，无法按 Steam 启动"
-                                    .to_owned(),
-                            });
-                            continue;
-                        };
-                        profile.app_id = Some(app_id);
-                        profile.launch_arguments = Some(arguments);
-                        profile.launch_executable = Some(executable.display().to_string());
-                        profile.launcher_process_name = Some("steam.exe".to_owned());
-                    } else if let Some(app_name) = game.epic_app_name.clone() {
-                        // Epic 游戏由 Epic 启动器按 URI 拉起，档案只需要 AppName。
-                        profile.epic_app_name = Some(app_name);
-                    }
-                    result.ready.push(ReadyGame {
-                        profile,
-                        source: game.source,
-                    });
-                }
-                None => result.ambiguous.push(AmbiguousGame {
-                    name: game.name.clone(),
-                    directory: game.directory.clone(),
-                    source: game.source.clone(),
-                    reason: if outcome.candidates.is_empty() {
-                        "没找到 x64 游戏程序".to_owned()
-                    } else {
-                        // 置信度只在内部用来判断"能不能直接加"，不显示分数。
-                        let base = format!(
-                            "有 {} 个候选，需要手动确认渲染程序",
-                            outcome.candidates.len()
-                        );
-                        // 平台游戏确认完就走平台启动（Steam 的 AppID / Epic 的 AppName 都从清单来）。
-                        let platform = if game.app_id.is_some() {
-                            Some("Steam")
-                        } else if game.epic_app_name.is_some() {
-                            Some("Epic")
-                        } else {
-                            None
-                        };
-                        match platform {
-                            Some(name) => format!("{base}（添加后按 {name} 启动）"),
-                            None => base,
-                        }
-                    },
-                }),
-            },
-            Err(error) => result.ambiguous.push(AmbiguousGame {
-                name: game.name.clone(),
-                directory: game.directory.clone(),
-                source: game.source.clone(),
-                reason: format!("扫描失败：{error}"),
-            }),
-        }
-    }
-
-    result
+    append_platform_games(&mut catalog, found, existing);
+    catalog
 }
 
-/// 自动添加的证据：是 UE 打包本体（`-Win64-Shipping.exe`），或同目录就有 DLSS-G 组件。
-///
-/// 返回一句人话说明（写进提示），不是证据时返回 `None`。
-fn auto_add_evidence(candidate: &launcher_core::discovery::RendererCandidate) -> Option<String> {
-    let name = candidate
+pub fn scan_renderer(
+    directory: &Path,
+    platform_game: bool,
+    cancel: &dyn Fn() -> bool,
+) -> RendererReview {
+    let limits = if platform_game {
+        PLATFORM_LIMITS
+    } else {
+        DiscoveryLimits::default()
+    };
+    discovery::renderer_candidates(directory, None, limits, cancel)
+        .map_err(|error| error.to_string())
+}
+
+pub fn profile_from_platform(
+    game: &FoundGame,
+    candidate: &RendererCandidate,
+) -> Result<GameProfile, String> {
+    let relative = renderer_relative(&game.directory, candidate)?;
+    let id = profile_id(game);
+    let mut profile = GameProfile::new(&id, &game.name, game.directory.clone());
+    profile.launch_mode.clone_from(&game.launch_mode);
+    profile.render_executable = Some(relative);
+    profile.proxy_index =
+        crate::settings_form::SettingsForm::recommended_proxy(&id, &game.directory);
+    if let Some(app_id) = &game.app_id {
+        profile.launch_arguments = Some(
+            launcher_core::steam::launch_arguments(app_id).map_err(|error| error.to_string())?,
+        );
+        profile.app_id = Some(app_id.clone());
+        profile.launch_executable =
+            platform_launcher(&game.directory).map(|executable| executable.display().to_string());
+        profile.launcher_process_name = Some("steam.exe".to_owned());
+    } else if let Some(app_name) = &game.epic_app_name {
+        launcher_core::platform::epic_launch_uri(app_name).map_err(|error| error.to_string())?;
+        profile.epic_app_name = Some(app_name.clone());
+    }
+    Ok(profile)
+}
+
+pub fn renderer_relative(
+    directory: &Path,
+    candidate: &RendererCandidate,
+) -> Result<String, String> {
+    let relative = candidate
         .path
-        .file_name()
-        .map(|value| value.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    if name.ends_with("-win64-shipping.exe") {
-        return Some("UE 打包本体".to_owned());
+        .strip_prefix(directory)
+        .map_err(|_| "渲染程序必须位于所选游戏目录。".to_owned())?;
+    if !std::fs::symlink_metadata(&candidate.path).is_ok_and(|metadata| metadata.is_file()) {
+        return Err("所选渲染程序已不可用，请重新扫描。".to_owned());
     }
-    let directory = candidate.path.parent()?;
-    for entry in std::fs::read_dir(directory).ok()?.flatten() {
-        let file = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        if file == "nvngx_dlssg.dll" || file == "sl.dlss_g.dll" {
-            return Some(format!("同目录有 {file}"));
-        }
-    }
-    None
+    Ok(relative.to_string_lossy().replace('/', "\\"))
 }
 
 /// Steam 游戏要用的 `Steam.exe`：先注册表（主库），再从游戏目录自己的库推。
@@ -430,6 +363,90 @@ mod tests {
         );
     }
 
+    struct TestGame(PathBuf);
+
+    impl TestGame {
+        fn new(label: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("dlssg-scan-{}-{label}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            Self(root)
+        }
+
+        fn platform(&self, mode: &str) -> FoundGame {
+            FoundGame {
+                name: "清单里的游戏名".to_owned(),
+                directory: self.0.clone(),
+                source: mode.to_owned(),
+                app_id: (mode == "Steam").then(|| "123456".to_owned()),
+                epic_app_name: (mode == "Epic").then(|| "TestApp".to_owned()),
+                launch_mode: mode.to_owned(),
+            }
+        }
+
+        fn write_exe(&self, relative: &str) {
+            let mut bytes = [0u8; 90];
+            bytes[..2].copy_from_slice(b"MZ");
+            bytes[60..64].copy_from_slice(&64u32.to_le_bytes());
+            bytes[64..68].copy_from_slice(b"PE\0\0");
+            bytes[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+            bytes[86] = 2;
+            let path = self.0.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+    }
+
+    impl Drop for TestGame {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn catalog_filters_existing_and_defers_renderer_scans() {
+        let test = TestGame::new("catalog");
+        test.write_exe("Binaries/Win64/Game-Win64-Shipping.exe");
+        let game = test.platform("Steam");
+        let mut catalog = Catalog::default();
+        append_platform_games(&mut catalog, vec![game.clone()], &[]);
+        assert_eq!(catalog.entries[0].game.directory(), test.0);
+        assert!(catalog.entries[0].review.is_none());
+        let review = scan_renderer(catalog.entries[0].game.directory(), true, &|| false).unwrap();
+        assert_eq!(review.candidates.len(), 1);
+        assert!(review.visited > 1);
+
+        let mut existing = Catalog::default();
+        append_platform_games(
+            &mut existing,
+            vec![game],
+            &[("direct-old".to_owned(), test.0.join("."))],
+        );
+        assert!(existing.entries.is_empty());
+    }
+
+    #[test]
+    fn platform_profiles_keep_catalog_metadata_and_stable_ids() {
+        let test = TestGame::new("platform-profile");
+        test.write_exe("Game.exe");
+        let outcome = scan_renderer(&test.0, true, &|| false).unwrap();
+        for mode in ["Steam", "Epic", "Direct"] {
+            let game = test.platform(mode);
+            let profile = profile_from_platform(&game, &outcome.candidates[0]).unwrap();
+            assert_eq!(profile.id, profile_id(&game));
+            assert_eq!(profile.name, game.name);
+            assert_eq!(profile.launch_mode, mode);
+            assert_eq!(profile.app_id, game.app_id);
+            assert_eq!(profile.epic_app_name, game.epic_app_name);
+            assert_eq!(profile.render_executable.as_deref(), Some("Game.exe"));
+            if mode == "Steam" {
+                assert_eq!(profile.launch_arguments.unwrap(), ["-applaunch", "123456"]);
+            } else {
+                assert!(profile.launch_executable.is_none());
+            }
+        }
+    }
+
     #[test]
     fn builtin_profile_carries_the_verified_fields() {
         let root = std::env::temp_dir().join(format!("dlssg-scan-{}-builtin", std::process::id()));
@@ -467,6 +484,24 @@ mod tests {
                 .ends_with(r"HT\Saved\Config\Windows")
         );
         assert!(profile.launch_executable.is_some(), "启动器路径要写进去");
+
+        let wuthering = Located {
+            game: &builtin::WUTHERING,
+            directory: root.join("Wuthering Waves Game"),
+            launcher: Some(root.join("launcher.exe")),
+            source: "浅层查找".to_owned(),
+        };
+        let wuthering_exe = wuthering.directory.join(wuthering.game.render_executable);
+        std::fs::create_dir_all(wuthering_exe.parent().unwrap()).unwrap();
+        std::fs::write(&wuthering_exe, b"MZ").unwrap();
+        let profile = profile_from_builtin(&root, &wuthering).unwrap();
+        assert_eq!(profile.id, "wuthering");
+        assert_eq!(profile.proxy_index, 1);
+        assert_eq!(profile.session_policy.as_deref(), Some("hot-restart:10"));
+        assert_eq!(
+            profile.launch_executable.as_deref(),
+            wuthering.launcher.as_ref().and_then(|p| p.to_str())
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -486,80 +521,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// 真机探针：`cargo test -p launcher --bin DlssgLauncher scan -- --ignored --nocapture probe_real_scan`
-    ///
-    /// 读本机的注册表与平台清单，打印扫描结论（不写偏好）。
     #[test]
-    #[ignore = "真机检查用：读本机 Steam/GOG/Epic 记录与注册表"]
+    #[ignore = "真机检查用：只读安装记录和赛马娘日服目录"]
     fn probe_real_scan() {
-        let root = Path::new(r"D:\Games\dlssg_for_sm86");
-        let result = scan(root, &[]);
-        println!("{}", result.summary());
-        for ready in &result.ready {
-            println!(
-                "可添加：{} → {}（{}；渲染 {}；启动器 {}；配置目录 {}；会话 {}；代理 {}）",
-                ready.profile.name,
-                ready.profile.directory.display(),
-                ready.source,
-                ready.profile.render_executable.as_deref().unwrap_or("?"),
-                ready
-                    .profile
-                    .launch_executable
-                    .as_deref()
-                    .unwrap_or("（未识别）"),
-                ready.profile.config_dir.as_deref().unwrap_or("（空）"),
-                ready.profile.session_policy.as_deref().unwrap_or("（空）"),
-                ready.profile.proxy_index
-            );
-        }
-        for item in &result.ambiguous {
-            println!(
-                "待确认：{} → {}（{}；{}）",
-                item.name,
-                item.directory.display(),
-                item.source,
-                item.reason
-            );
-        }
-        for note in &result.notes {
-            println!("说明：{note}");
-        }
-        // 顺便量一下浅层兜底的代价：它是注册表认不出内置游戏时唯一会读到磁盘外层的步骤。
-        let drives = launcher_win::drives::fixed_drive_roots();
-        let started = std::time::Instant::now();
-        let outcome = builtin::search_game_directory(&builtin::WUTHERING, &drives, SEARCH_LIMITS);
+        let start = std::time::Instant::now();
+        let catalog = discover(&[], &|| false);
         println!(
-            "浅层查找：固定磁盘 {} 个（{}），读过 {} 个目录，用时 {:?}，截断 {}，命中 {:?}，排除 {:?}",
-            drives.len(),
-            drives
-                .iter()
-                .map(|path| path.display().to_string())
-                .collect::<Vec<_>>()
-                .join("、"),
-            outcome.visited,
-            started.elapsed(),
-            outcome.truncated,
-            outcome.directories,
-            outcome.rejected
+            "发现安装：{} 个，用时 {:?}",
+            catalog.entries.len(),
+            start.elapsed()
         );
-    }
-
-    #[test]
-    fn summary_counts_both_buckets() {
-        let result = ScanResult {
-            ready: Vec::new(),
-            ambiguous: vec![AmbiguousGame {
-                name: "X".to_owned(),
-                directory: PathBuf::from(r"D:\X"),
-                source: "Steam".to_owned(),
-                reason: "没找到 x64 游戏程序".to_owned(),
-            }],
-            notes: vec!["没有 GOG 记录".to_owned()],
+        let Some(entry) = catalog
+            .entries
+            .iter()
+            .find(|entry| entry.game.directory().ends_with("UmamusumePrettyDerby_Jpn"))
+        else {
+            println!("未发现赛马娘日服，跳过单游戏扫描");
+            return;
         };
-        let text = result.summary();
-        assert!(text.contains("可添加 0 个"), "{text}");
-        assert!(text.contains("需要确认 1 个"), "{text}");
-        assert!(text.contains("没有 GOG 记录"), "{text}");
+        let start = std::time::Instant::now();
+        let outcome = scan_renderer(entry.game.directory(), true, &|| false).expect("扫描");
+        println!(
+            "单游戏：{}，{} 个目录，{} 个候选，用时 {:?}",
+            entry.game.name(),
+            outcome.visited,
+            outcome.candidates.len(),
+            start.elapsed()
+        );
     }
 
     #[test]

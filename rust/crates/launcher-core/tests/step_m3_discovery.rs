@@ -73,6 +73,45 @@ fn scan(root: &Path) -> launcher_core::discovery::DiscoveryOutcome {
     renderer_candidates(root, None, DiscoveryLimits::default(), &never).expect("扫描")
 }
 
+#[cfg(windows)]
+#[test]
+fn enumeration_ignores_linked_directories_and_executables() {
+    let tree = Tree::new("links");
+    let game = tree.dir("game");
+    let target = tree.dir("other");
+    let target_exe = tree.pe("other/Other.exe", true, false);
+    tree.pe("game/Game.exe", true, false);
+
+    let junction = game.join("Mounted");
+    let output = std::process::Command::new("cmd.exe")
+        .args(["/D", "/C", "mklink", "/J"])
+        .arg(&junction)
+        .arg(&target)
+        .output()
+        .expect("mklink /J");
+    assert!(output.status.success(), "{output:?}");
+    let symlink = game.join("Linked.exe");
+    let has_symlink = match std::os::windows::fs::symlink_file(&target_exe, &symlink) {
+        Ok(()) => true,
+        Err(error) if error.raw_os_error() == Some(1314) => {
+            eprintln!("跳过文件符号链接：当前账户无创建权限");
+            false
+        }
+        Err(error) => panic!("无法创建测试符号链接：{error}"),
+    };
+
+    let outcome = scan(&game);
+    assert_eq!(outcome.visited, 1);
+    assert_eq!(outcome.candidates.len(), 1);
+    assert_eq!(outcome.candidates[0].relative, "Game.exe");
+    assert!(renderer_candidates(&junction, None, DiscoveryLimits::default(), &never).is_err());
+    std::fs::remove_dir(&junction).unwrap();
+    if has_symlink {
+        std::fs::remove_file(&symlink).unwrap();
+    }
+    assert!(target_exe.is_file());
+}
+
 #[test]
 fn ue_game_with_frame_generation_scores_highest() {
     let tree = Tree::new("ue");

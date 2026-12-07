@@ -488,3 +488,76 @@ fn third_party_proxy_file_is_never_overwritten() {
     );
     session.finish().expect("收尾");
 }
+
+#[test]
+fn rr_links_participate_in_journal_restore_and_missing_resources() {
+    let fixture = setup("rr043");
+    assert_eq!(
+        launcher_core::resources::missing_ray_reconstruction_files(&fixture.project).len(),
+        2
+    );
+    for relative in launcher_core::resources::ray_reconstruction_required() {
+        let path = fixture.project.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"rr").unwrap();
+    }
+    assert!(
+        launcher_core::resources::missing_ray_reconstruction_files(&fixture.project).is_empty()
+    );
+    let deployment = Deployment::new(
+        &fixture.project,
+        &fixture.render,
+        ProxyChoice::default_choice(),
+    );
+    assert_eq!(deployment.resource_specs().len(), 6);
+    let ops = FakeSymlinkOps::new();
+    let mutex = FakeMutexOps::new();
+    let mut session = DeploymentSession::open(
+        &mutex,
+        &fixture.root,
+        &fixture.render,
+        fixture.session_journal(),
+    )
+    .unwrap();
+    let installed = install_resources(&mut session, &ops, &deployment, false).unwrap();
+    assert_eq!(installed.created.len(), 6);
+    assert_eq!(
+        session
+            .journal()
+            .operations_of(launcher_core::journal::OperationKind::Link)
+            .len(),
+        6
+    );
+    let allowed: Vec<_> = deployment
+        .all_specs()
+        .into_iter()
+        .map(|s| (s.path, s.target))
+        .collect();
+    let outcome = launcher_core::restore::restore(
+        &mut session,
+        &ops,
+        &Default::default(),
+        &|_| Ok(()),
+        &allowed,
+    )
+    .unwrap();
+    assert!(outcome.is_complete(), "{outcome:?}");
+    assert_eq!(ops.count(), 0);
+    assert_resources_removed(&deployment, None, None, &ops).unwrap();
+    let repeated = launcher_core::restore::restore(
+        &mut session,
+        &ops,
+        &Default::default(),
+        &|_| Ok(()),
+        &allowed,
+    )
+    .unwrap();
+    assert!(repeated.is_complete());
+    assert!(
+        undo_resources(&ops, &deployment)
+            .unwrap()
+            .removed
+            .is_empty()
+    );
+    session.finish().unwrap();
+}

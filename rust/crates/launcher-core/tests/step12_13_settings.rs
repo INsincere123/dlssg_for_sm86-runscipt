@@ -189,7 +189,7 @@ fn settings_can_be_imported_from_the_release_ini() {
     let report = settings.apply_ini(&release).expect("导入");
 
     assert_eq!(report.unknown, Vec::<String>::new(), "不应有未知键");
-    assert_eq!(report.applied.len(), 11, "发行配置是 11 键");
+    assert_eq!(report.applied.len(), 14, "0.4.3 发行配置是 14 键");
     assert!(settings.enabled);
     assert_eq!(settings.max_generated_frames, 3);
     assert_eq!(settings.preset, Preset::A);
@@ -246,7 +246,7 @@ fn import_reports_unknown_sections_without_failing() {
         .apply_ini("[General]\r\nEnabled=1\r\n[Compatibility]\r\nFoo=Bar\r\n")
         .expect("导入");
     assert_eq!(report.unknown, vec!["Compatibility.Foo".to_owned()]);
-    assert!(report.hints.iter().any(|hint| hint.contains("12 键模型")));
+    assert!(report.hints.iter().any(|hint| hint.contains("结构化模型")));
 }
 
 #[test]
