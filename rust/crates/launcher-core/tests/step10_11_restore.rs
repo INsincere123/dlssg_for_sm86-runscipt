@@ -674,6 +674,10 @@ fn deploy_then_interrupt_then_restore_round_trip() {
     }
     let record = scenario.state.join(state_relative_path("fixture"));
     assert!(record.is_file(), "中断后记录应留在磁盘上");
+    let jit = deployment.resource_root().join("jit");
+    std::fs::create_dir(&jit).expect("游戏侧 JIT 缓存目录");
+    let cache = jit.join("kernel.cubin");
+    std::fs::write(&cache, b"cache").expect("JIT 缓存文件");
     let interrupted = launcher_core::journal_store::load(&record)
         .expect("读记录")
         .expect("记录存在");
@@ -695,7 +699,7 @@ fn deploy_then_interrupt_then_restore_round_trip() {
     assert!(outcome.is_complete(), "{:?}", outcome.conflicts);
     assert!(record.exists(), "验证前保留原记录");
     assert_eq!(scenario.ops.removed().len(), 5, "5 个资源链接都应拆除");
-    assert!(!scenario.render.join("dlssg_sm86").exists(), "资源根应删除");
+    assert_eq!(std::fs::read(cache).expect("保留 JIT 缓存"), b"cache");
     // 收尾残留检查：本启动器部署的东西都不能留下
     assert_resources_removed(&deployment, None, None, &scenario.ops).expect("不应有残留");
     session.finish().expect("收尾");

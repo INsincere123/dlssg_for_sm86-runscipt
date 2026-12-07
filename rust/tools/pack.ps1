@@ -1,7 +1,7 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-    打包唯一全量版（组件 0.4.3），exe 在根，六组 DLL 与 INI 在 bin\。
+    打包锁定组件版本的全量版，exe 在根，六组 DLL 与 INI 在 bin\。
 .DESCRIPTION
     默认或 -Mode full；light/sr 已停用。包含 SR/RR，必需清单与运行时共用。
     -Compress none|zip|max；-Zip 兼容旧调用。临时构建和校验通过后才替换成品。
@@ -173,7 +173,7 @@ DLSSG 启动器 $display（$Mode）
   logs\     运行日志与结果报告（超过 7 天的 .log 会自动清理）
   .state\   部署记录（游戏在跑时会存在，恢复完成后自动删除）
 
-统一全量版：包含 SR 超分与 RR 光线重建资源，组件版本 0.4.3。
+统一全量版：包含 SR 超分与 RR 光线重建资源，组件版本 $($resourceLock.version)。
   新建配置 SR 默认 Auto-INT8、RR 默认 Mixed；已有配置保留原值，RR 需要游戏本身开启光线重建。
   修改组件配置后需重启游戏。高级设置可开启 HUD 与官方 FP16 对比热键。
 
@@ -215,7 +215,7 @@ $manifest = [pscustomobject]@{
     version = $version
     mode    = $Mode
     layout  = 'exe at root, payload under bin/'
-    componentVersion = '0.4.3'
+    componentVersion = $resourceLock.version
     appliesTo = $null
     created = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK')
     totals  = [pscustomobject]@{ files = $rows.Count; bytes = $total }

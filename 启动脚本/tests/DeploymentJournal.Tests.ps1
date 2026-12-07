@@ -371,9 +371,14 @@ finally { Close-DeploymentJournal }
     $op=Start-DeploymentOperation directory $deployment.Root
     [void][IO.Directory]::CreateDirectory($deployment.Root); Complete-DeploymentOperation $op
     $sentinel=Join-Path $deployment.Root 'game-log.txt'; [IO.File]::WriteAllText($sentinel,'preserve logs')
+    $jit = Join-Path $deployment.Root 'jit'
+    [void][IO.Directory]::CreateDirectory($jit)
+    $cache = Join-Path $jit 'kernel.cubin'
+    [IO.File]::WriteAllText($cache, 'preserve cache')
     Reload-TestJournal; Restore-RecordedDeployment
     Assert-Test ([IO.File]::ReadAllText($sentinel) -eq 'preserve logs') 'Resource directory contents lost.'
-    Write-Host 'PASS: new empty resource root removed, nonempty root and logs preserved.'
+    Assert-Test ([IO.File]::ReadAllText($cache) -eq 'preserve cache') 'JIT cache was removed.'
+    Write-Host 'PASS: new empty resource root removed, logs and JIT cache preserved.'
 
     Write-Host "All isolated checks passed. Artifacts: $testRoot"
 }

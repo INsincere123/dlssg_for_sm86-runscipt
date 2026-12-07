@@ -64,7 +64,7 @@ try {
     $proxy = Join-Path $fixture 'version.dll'
     Put $proxy 'base'
     $packageRows = $rows + [pscustomobject]@{ path = 'version.dll'; bytes = 4; sha256 = (Get-FileHash -LiteralPath $proxy).Hash }
-    $lock = [pscustomobject]@{ version = '0.4.3'; url = 'http://127.0.0.1:9/unavailable.zip'; sha256 = ('0' * 64); files = $packageRows }
+    $lock = [pscustomobject]@{ version = '0.4.3-bugfix'; url = 'http://127.0.0.1:9/unavailable.zip'; sha256 = ('0' * 64); files = $packageRows }
     Put (Join-Path $fixture 'rust/resources/0.4.3.json') ($lock | ConvertTo-Json -Depth 5)
     Put (Join-Path $fixture 'rust/target/release/DlssgLauncher.exe') 'fake executable: version probing falls back to Cargo.toml'
     Put (Join-Path $fixture 'rust/crates/launcher/Cargo.toml') "version = `"0.3.1`""
@@ -78,7 +78,8 @@ try {
     Assert-PayloadFiles (Join-Path $package 'bin') $rows
     Check (Test-Path -LiteralPath ($package + '.zip')) '未生成测试 ZIP'
     $manifest = Get-Content -LiteralPath (Join-Path $package 'package-manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-    Check ($manifest.componentVersion -eq '0.4.3') '包组件版本错误'
+    Check ($manifest.componentVersion -eq $lock.version) '包组件版本错误'
+    Check ((Get-Content -LiteralPath (Join-Path $package 'README.txt') -Raw -Encoding UTF8).Contains($lock.version)) '包内说明缺少组件版本'
     foreach ($row in $rows) { Check (@($manifest.files | Where-Object { $_.path -eq ('bin\' + $row.path.Replace('/', '\')) }).Count -eq 1) 'SR/RR 清单缺失或重复' }
     $ErrorActionPreference = 'Continue' # Expected native failures write stderr in Windows PowerShell 5.1.
     foreach ($mode in 'light', 'sr') {

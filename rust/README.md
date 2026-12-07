@@ -1,4 +1,4 @@
-# rust/ — Rust 单 EXE 启动器（v0.3.1，组件 0.4.3）
+# rust/ — Rust 单 EXE 启动器（v0.3.1，组件 0.4.3-bugfix2）
 
 界面 + 引擎都在一个 `DlssgLauncher.exe` 里：不带参数是单窗口界面，带 `--engine` 是引擎。
 计划与任务清单见 [plan/plan.md](plan/plan.md)（源：`plan/plan.json`）。版本号取自
@@ -66,7 +66,7 @@ bin\dlssg_sm86\rr\{rr_kernels,nvngx_dlssd}.dll
 新记录同时保存渲染 EXE 和独立官方启动器的完整路径。手动恢复会核验这些进程均已退出，
 无法读取同名候选的路径时会保留部署。旧记录需要原游戏偏好来补足路径。
 
-## 0.4.3 配置与资源
+## 0.4.3-bugfix2 配置与资源
 
 新建游戏默认：插帧 DLSS / 4X / Quality / Optimized=1 / Preset=A，SR 为 Auto-INT8，RR 为 Mixed；HUD 与逐帧计时关闭。已有游戏保留保存的值，旧偏好缺少 RR 字段时继续关闭。完整自定义 INI 未写 SR/RR 时遵循组件上游默认 Off。
 已有偏好保留旧值，缺失的新字段补默认值；启动器版本与组件版本分别显示。
@@ -86,12 +86,13 @@ Auto-PERF/Auto-INT8 默认只在性能/超级性能画质档加速，其他档�
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File rust/tools/Get-043Resources.ps1
 # 已有官方下载包时可复用：
-powershell -NoProfile -ExecutionPolicy Bypass -File rust/tools/Get-043Resources.ps1 -ArchivePath C:\下载\dlssg-release-0.4.3-x64.zip
+powershell -NoProfile -ExecutionPolicy Bypass -File rust/tools/Get-043Resources.ps1 -ArchivePath C:\下载\dlssg-release-0.4.3-bugfix2-x64.zip
 ```
 
 固定版本、官方下载地址、压缩包及全部 DLL 的哈希记录在 `resources/0.4.3.json`。
-工具先核对固定 SHA256 和包内清单，在临时目录验证全部资源后才替换仓库内的对应 DLL；
-旧文件及哈希保存在 `.git/upgrade-backups/0.4.3-<GUID>`，替换失败会回滚。
+工具先核对 ZIP 的固定 SHA256，再按锁定清单验证临时目录中的全部资源，随后替换仓库内的对应 DLL。
+旧文件及哈希保存在 `.git/upgrade-backups/0.4.3-bugfix2-<GUID>`，替换失败会回滚。
+升级资源前先结束游戏会话并完成部署恢复。上游 PTX JIT 缓存位于游戏侧 `dlssg_sm86/jit/`，启动器恢复时会保留该目录。
 不改游戏目录，不更新上游 Git；旧 `.git/upgrade-backups/0.4.2-final` 备份保留。
 
 界面、引擎预检与打包使用共用必需文件清单。缺少 SR/RR 时提示路径，阻止开启相应功能；
