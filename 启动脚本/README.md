@@ -4,6 +4,16 @@
 
 ## 入口与模块
 
+Rust 启动器的实现见 [Rust README](../rust/README.md)。两个实现的配置互斥均使用实际
+`Engine.ini` 路径计算。Rust 若读到旧的 `启动脚本/.state` 记录，会在命中路径上恢复，
+并在残留检查通过后删除记录。
+Rust 引擎按完整渲染 EXE 路径监控，新部署的记录保存目标进程路径，手动恢复时根据记录核验。
+Rust 界面按请求 ID 与子进程 PID 跟踪提权交接，收到本次启动确认后才自动收进托盘。
+收进托盘后 GUI 进程退出，原生托盘继续等待已接管的引擎结果，启动失败时重新打开窗口。
+Rust 设置窗口按游戏 ID 保存，代理选项随该游戏部署状态更新。引擎识别与校准有独立入口。
+Rust 界面、引擎预检及全量包和超分补丁共用必需超分文件清单，要求 `sr_kernels.dll` 和
+`nvngx_dlss.dll` 齐全。轻量包支持超分关闭模式 `Off`。
+
 ### 独立 DLSSG 通用启动器
 
 `通用启动器.bat` 打开 `scripts/ui/Show-DlssgLauncher.ps1`。界面与游戏列表独立，首次为空；本机偏好和运行请求保存在 `%LOCALAPPDATA%\DlssgOnlyLauncher\<目录路径哈希>`。模型及请求在 `scripts/common/DlssgOnlyLauncher.ps1`，安装发现和渲染候选在 `scripts/common/GameDiscovery.ps1`。

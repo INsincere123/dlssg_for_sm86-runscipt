@@ -9,7 +9,10 @@
 //!    判断依据是**目标**是否为目录。
 //! 3. 互斥是线程所有的：`ReleaseMutex` 必须由获取它的线程调用（引擎是单线程，够用）。
 
+pub mod activate;
+pub mod drives;
 pub mod elevate;
+pub mod fontmap;
 pub mod gpu;
 pub mod ipc;
 pub mod registry;
@@ -46,6 +49,9 @@ const WAIT_ABANDONED: u32 = 0x80;
 const WAIT_TIMEOUT: u32 = 0x102;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_PATH_NOT_FOUND: u32 = 3;
+const ERROR_NO_MORE_FILES: u32 = 18;
+const ERROR_INVALID_PARAMETER: i32 = 87;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
 #[repr(C)]
 struct FileTime {
@@ -135,6 +141,17 @@ unsafe extern "system" {
         user: *mut FileTime,
     ) -> i32;
     fn GetCurrentProcessId() -> u32;
+    fn GetCurrentProcess() -> Handle;
+    fn DuplicateHandle(
+        source_process: Handle,
+        source: Handle,
+        target_process: Handle,
+        target: *mut Handle,
+        access: u32,
+        inherit: i32,
+        options: u32,
+    ) -> i32;
+    fn GetProcessId(process: Handle) -> u32;
     fn GetConsoleWindow() -> Handle;
     fn CreateProcessW(
         application: *const u16,
@@ -151,6 +168,18 @@ unsafe extern "system" {
     fn GetExitCodeProcess(process: Handle, code: *mut u32) -> i32;
     fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> Handle;
     fn TerminateProcess(process: Handle, code: u32) -> i32;
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
+    fn GetTokenInformation(
+        token: Handle,
+        class: u32,
+        info: *mut c_void,
+        length: u32,
+        needed: *mut u32,
+    ) -> i32;
 }
 
 fn last_error() -> Error {
@@ -216,6 +245,75 @@ pub struct Spawned {
 }
 
 impl Spawned {
+    /// 将等待句柄交给同一 EXE 的另一个进程。交接失败时收回复制的句柄。
+    pub fn transfer_to(&self, pid: u32, publish: impl FnOnce(isize) -> Result<()>) -> Result<()> {
+        const PROCESS_DUP_HANDLE: u32 = 0x40;
+        const DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
+        const DUPLICATE_SAME_ACCESS: u32 = 0x2;
+        let own = std::env::current_exe().map_err(Error::io_plain)?;
+        let target = unsafe {
+            OpenProcess(
+                PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        };
+        if target == 0 {
+            return Err(last_error());
+        }
+        let result = (|| {
+            if !executable_path_of(target).is_some_and(|path| {
+                path.to_string_lossy()
+                    .eq_ignore_ascii_case(&own.to_string_lossy())
+            }) {
+                return Err(Error::invalid("无法核对托盘进程的程序路径。"));
+            }
+            let current = unsafe { GetCurrentProcess() };
+            let mut remote = 0;
+            if unsafe {
+                DuplicateHandle(
+                    current,
+                    self.handle,
+                    target,
+                    &mut remote,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            } == 0
+            {
+                return Err(last_error());
+            }
+            let result = publish(remote);
+            if result.is_err() {
+                // DUPLICATE_CLOSE_SOURCE 即使复制失败也会关闭源句柄。
+                unsafe {
+                    DuplicateHandle(
+                        target,
+                        remote,
+                        0,
+                        std::ptr::null_mut(),
+                        0,
+                        0,
+                        DUPLICATE_CLOSE_SOURCE,
+                    )
+                };
+            }
+            result
+        })();
+        unsafe { CloseHandle(target) };
+        result
+    }
+
+    /// # Safety
+    /// `handle` 必须是已转交给本进程且尚未被接管的进程句柄。
+    pub unsafe fn from_transferred_handle(handle: isize) -> Self {
+        Self {
+            pid: unsafe { GetProcessId(handle) },
+            handle,
+        }
+    }
+
     /// 等它结束并取退出码（`None` 表示超时）。
     pub fn wait(&self, timeout: std::time::Duration) -> Option<u32> {
         const WAIT_OBJECT_0: u32 = 0;
@@ -231,9 +329,24 @@ impl Spawned {
         Some(code)
     }
 
-    /// 放弃等待（不终止子进程）；句柄由 `Drop` 关闭。
-    pub fn forget(mut self) {
-        self.handle = 0;
+    /// 查询子进程是否已退出。句柄查询失败与子进程仍在运行是不同结果。
+    pub fn try_wait(&self) -> Result<Option<u32>> {
+        match unsafe { WaitForSingleObject(self.handle, 0) } {
+            WAIT_TIMEOUT => Ok(None),
+            WAIT_OBJECT_0 => {
+                let mut code = 0;
+                if unsafe { GetExitCodeProcess(self.handle, &mut code) } == 0 {
+                    return Err(last_error());
+                }
+                Ok(Some(code))
+            }
+            _ => Err(last_error()),
+        }
+    }
+
+    /// 放弃等待（仅关闭本进程持有的句柄）。
+    pub fn forget(self) {
+        drop(self);
     }
 }
 
@@ -472,6 +585,11 @@ impl ProcessProbe for WinProcessProbe {
         let mut raw: ProcessEntry32W = unsafe { std::mem::zeroed() };
         raw.size = std::mem::size_of::<ProcessEntry32W>() as u32;
         let mut ok = unsafe { Process32FirstW(snapshot, &mut raw) };
+        if ok == 0 {
+            let error = last_error();
+            unsafe { CloseHandle(snapshot) };
+            return Err(error);
+        }
         while ok != 0 {
             entries.push(ProcessEntry {
                 pid: raw.process_id,
@@ -481,7 +599,13 @@ impl ProcessProbe for WinProcessProbe {
             });
             ok = unsafe { Process32NextW(snapshot, &mut raw) };
         }
+        let code = last_error_code();
         unsafe { CloseHandle(snapshot) };
+        if code != ERROR_NO_MORE_FILES {
+            return Err(Error::io_plain(std::io::Error::from_raw_os_error(
+                code as i32,
+            )));
+        }
         Ok(entries)
     }
 
@@ -504,146 +628,7 @@ impl ProcessProbe for WinProcessProbe {
     }
 }
 
-/// 一组"要匹配的进程"条件：完整路径、进程名（不带 `.exe`）、所在目录，三者任一命中即可。
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct ProcessFilter {
-    pub executables: Vec<PathBuf>,
-    pub names: Vec<String>,
-    pub directory: Option<PathBuf>,
-}
-
-impl ProcessFilter {
-    pub fn is_empty(&self) -> bool {
-        self.executables.is_empty() && self.names.is_empty() && self.directory.is_none()
-    }
-
-    fn matches(&self, entry: &launcher_core::ProcessEntry) -> bool {
-        let path = entry
-            .executable
-            .as_ref()
-            .map(|path| path.to_string_lossy().replace('/', "\\").to_lowercase());
-        if let Some(path) = path.as_deref() {
-            let by_path = self.executables.iter().any(|candidate| {
-                candidate
-                    .to_string_lossy()
-                    .replace('/', "\\")
-                    .to_lowercase()
-                    == path
-            });
-            if by_path {
-                return true;
-            }
-            if let Some(directory) = self.directory.as_ref() {
-                let prefix = format!(
-                    "{}\\",
-                    directory
-                        .to_string_lossy()
-                        .replace('/', "\\")
-                        .trim_end_matches('\\')
-                        .to_lowercase()
-                );
-                if path.starts_with(&prefix) {
-                    return true;
-                }
-            }
-        }
-        // 路径读不到（提权进程）时按名字兜底。
-        self.names
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(&entry.name))
-    }
-}
-/// 找出与给定可执行文件匹配的进程（完整路径或进程名，大小写不敏感）。
-///
-/// 游戏常常以管理员身份运行，非提权进程的 `QueryFullProcessImageName` 会失败，
-/// 所以路径读不到时退一步用进程名匹配——这正是"检测到游戏在跑"需要的鲁棒性。
-pub fn processes_matching(executables: &[PathBuf]) -> Vec<u32> {
-    let filter = ProcessFilter {
-        executables: executables.to_vec(),
-        names: executables
-            .iter()
-            .filter_map(|path| {
-                path.file_stem()
-                    .map(|stem| stem.to_string_lossy().into_owned())
-            })
-            .collect(),
-        directory: None,
-    };
-    matching_processes(&filter)
-}
-
-/// 命中过滤条件的进程号（不含本进程）。
-pub fn matching_processes(filter: &ProcessFilter) -> Vec<u32> {
-    if filter.is_empty() {
-        return Vec::new();
-    }
-    let entries = match WinProcessProbe.list() {
-        Ok(entries) => entries,
-        Err(_) => return Vec::new(),
-    };
-    let current = unsafe { GetCurrentProcessId() };
-    entries
-        .into_iter()
-        .filter(|entry| entry.pid != current)
-        .filter(|entry| filter.matches(entry))
-        .map(|entry| entry.pid)
-        .collect()
-}
-
-/// 结束命中过滤条件的所有进程，并等它们退出（最多 `wait`）。
-///
-/// 返回 `(已结束的 PID, 失败的 PID)`；游戏以管理员运行时调用方必须提权。
-pub fn terminate_matching(
-    filter: &ProcessFilter,
-    wait: std::time::Duration,
-) -> (Vec<u32>, Vec<u32>) {
-    let mut terminated: Vec<u32> = Vec::new();
-    let mut failed: Vec<u32> = Vec::new();
-    for pid in matching_processes(filter) {
-        if terminate_pid(pid, wait) {
-            terminated.push(pid);
-        } else {
-            failed.push(pid);
-        }
-    }
-    (terminated, failed)
-}
-
-/// 找出可执行文件位于给定目录之内的进程（大小写不敏感，要求 `\` 边界）。
-///
-/// 用于"官方启动器已经起来了吗"这类判断：二游的启动器进程名常常和入口 EXE 不同
-/// （鸣潮入口 `NTELauncher.exe` 起的是 `NTELauncher\NTEGame.exe`），按目录判断更稳。
-pub fn processes_in_directory(directory: &Path) -> Vec<u32> {
-    let root = directory
-        .to_string_lossy()
-        .replace('/', "\\")
-        .to_lowercase();
-    let prefix = format!("{}\\", root.trim_end_matches('\\'));
-    let entries = match WinProcessProbe.list() {
-        Ok(entries) => entries,
-        Err(_) => return Vec::new(),
-    };
-    let current = unsafe { GetCurrentProcessId() };
-    entries
-        .into_iter()
-        .filter(|entry| entry.pid != current)
-        .filter(|entry| {
-            entry
-                .executable
-                .as_ref()
-                .map(|path| {
-                    path.to_string_lossy()
-                        .replace('/', "\\")
-                        .to_lowercase()
-                        .starts_with(&prefix)
-                })
-                .unwrap_or(false)
-        })
-        .map(|entry| entry.pid)
-        .collect()
-}
-
-/// 指定 PID 的进程是否还活着（打不开也算不存在：可能已退出或权限不足）。
+/// 查询已知 PID 是否存活。
 pub fn process_running(pid: u32) -> bool {
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const STILL_ACTIVE: u32 = 259;
@@ -660,66 +645,6 @@ pub fn process_running(pid: u32) -> bool {
     ok != 0 && code == STILL_ACTIVE
 }
 
-/// 结束指定 PID 的进程（需要权限），并等它退出。
-pub fn terminate_pid(pid: u32, wait: std::time::Duration) -> bool {
-    const PROCESS_TERMINATE: u32 = 0x0001;
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    if pid == 0 {
-        return false;
-    }
-    let handle = unsafe {
-        OpenProcess(
-            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
-            0,
-            pid,
-        )
-    };
-    if handle == 0 {
-        return false;
-    }
-    let ok = unsafe { TerminateProcess(handle, 1) };
-    unsafe { WaitForSingleObject(handle, wait.as_millis().min(30_000) as u32) };
-    unsafe { CloseHandle(handle) };
-    ok != 0
-}
-
-/// 结束与给定可执行文件匹配的所有进程，并等它们退出（最多 `wait`）。
-///
-/// 返回 `(已结束的 PID, 失败的 PID)`；需要权限（游戏以管理员运行时，调用方必须提权）。
-pub fn terminate_processes(
-    executables: &[PathBuf],
-    wait: std::time::Duration,
-) -> (Vec<u32>, Vec<u32>) {
-    const PROCESS_TERMINATE: u32 = 0x0001;
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-
-    let mut terminated: Vec<u32> = Vec::new();
-    let mut failed: Vec<u32> = Vec::new();
-    for pid in processes_matching(executables) {
-        let handle = unsafe {
-            OpenProcess(
-                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
-                0,
-                pid,
-            )
-        };
-        if handle == 0 {
-            failed.push(pid);
-            continue;
-        }
-        let ok = unsafe { TerminateProcess(handle, 1) };
-        // 等它真的退出，避免后续恢复步骤还看到残留文件被占用。
-        unsafe { WaitForSingleObject(handle, wait.as_millis().min(30_000) as u32) };
-        unsafe { CloseHandle(handle) };
-        if ok != 0 {
-            terminated.push(pid);
-        } else {
-            failed.push(pid);
-        }
-    }
-    (terminated, failed)
-}
-
 fn process_name(entry: &ProcessEntry32W) -> String {
     let end = entry
         .exe_file
@@ -727,27 +652,92 @@ fn process_name(entry: &ProcessEntry32W) -> String {
         .position(|unit| *unit == 0)
         .unwrap_or(entry.exe_file.len());
     let text = String::from_utf16_lossy(&entry.exe_file[..end]);
-    text.strip_suffix(".exe")
-        .or_else(|| text.strip_suffix(".EXE"))
+    Path::new(&text)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
         .unwrap_or(&text)
         .to_owned()
 }
 
-fn executable_path(pid: u32) -> Option<PathBuf> {
+pub(crate) fn executable_path(pid: u32) -> Option<PathBuf> {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle == 0 {
         return None;
     }
-    let mut buffer = vec![0u16; 1024];
+    let path = executable_path_of(handle);
+    unsafe { CloseHandle(handle) };
+    path
+}
+
+fn executable_path_of(handle: Handle) -> Option<PathBuf> {
+    let mut buffer = [0u16; 1024];
+    query_executable_path(handle, &mut buffer).or_else(|| {
+        (last_error_code() == ERROR_INSUFFICIENT_BUFFER)
+            .then(|| query_executable_path(handle, &mut vec![0u16; 32768]))
+            .flatten()
+    })
+}
+
+fn query_executable_path(handle: Handle, buffer: &mut [u16]) -> Option<PathBuf> {
     let mut size = buffer.len() as u32;
     let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut size) };
-    unsafe { CloseHandle(handle) };
     if ok == 0 {
         return None;
     }
     Some(PathBuf::from(String::from_utf16_lossy(
         &buffer[..size as usize],
     )))
+}
+
+/// 对同一个打开的句柄核对完整路径并结束进程，避免 PID 回收后误伤其他进程。
+pub fn terminate_verified(
+    pid: u32,
+    targets: &launcher_core::session::ExecutableTargets,
+    wait: std::time::Duration,
+) -> Result<()> {
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    if pid == std::process::id() {
+        return Err(Error::invalid("不能结束当前恢复进程。"));
+    }
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+            0,
+            pid,
+        )
+    };
+    if handle == 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER) {
+            return Ok(());
+        }
+        return Err(Error::io_plain(error));
+    }
+    let result = (|| {
+        if unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0 {
+            return Ok(());
+        }
+        let executable = executable_path_of(handle)
+            .ok_or_else(|| Error::unavailable(format!("无法在结束前核验进程 PID {pid}")))?;
+        if !targets.matches(&launcher_core::path::PathContext::current()?, &executable)? {
+            return Err(Error::invalid(format!(
+                "PID {pid} 的路径已变化：{}",
+                executable.display()
+            )));
+        }
+        if unsafe { TerminateProcess(handle, 1) } == 0 {
+            return Err(last_error());
+        }
+        if unsafe { WaitForSingleObject(handle, wait.as_millis().min(30_000) as u32) }
+            != WAIT_OBJECT_0
+        {
+            return Err(Error::unavailable(format!("等待进程 PID {pid} 退出超时")));
+        }
+        Ok(())
+    })();
+    unsafe { CloseHandle(handle) };
+    result
 }
 
 fn started_at(pid: u32) -> Result<SystemTime> {
@@ -833,21 +823,53 @@ impl Clock for SystemClock {
 }
 
 /// 当前进程是否处于高完整性（提权）上下文。
+///
+/// 用令牌里的 `TokenElevation` 判断，不启动子进程：以前跑 `net session`，
+/// 在 `windows` 子系统的提权子进程里会闪一下控制台窗口
+/// （显卡改名正是跑在那条路径上），而且 Server 服务停掉时会误报未提权。
 pub fn is_elevated() -> bool {
-    std::process::Command::new("cmd")
-        .args(["/c", "net", "session"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ELEVATION: u32 = 20;
+    let mut token: Handle = 0;
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return false;
+    }
+    let mut elevated: u32 = 0;
+    let mut needed: u32 = 0;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_ELEVATION,
+            (&mut elevated as *mut u32).cast::<c_void>(),
+            4,
+            &mut needed,
+        )
+    };
+    unsafe { CloseHandle(token) };
+    ok != 0 && elevated != 0
 }
 
 /// 用系统默认程序打开一个路径（日志目录、偏好文件等）。
 pub fn open_path(path: &Path) -> Result<()> {
+    let file = path_wide(path);
+    shell_open(&file, &path.display().to_string())
+}
+
+/// 用系统默认处理器打开一个目标：协议 URI。
+///
+/// Epic 游戏靠它走 `com.epicgames.launcher://apps/<AppName>?action=launch&silent=true`：
+/// 由系统找到（必要时拉起）Epic 启动器，再让它启动游戏。直接起渲染 EXE 会绕开
+/// Epic 的归属校验和在线服务，和 Steam 那边是同一类问题。
+pub fn open_target(target: &str) -> Result<()> {
+    if target.trim().is_empty() {
+        return Err(Error::invalid("要打开的目标为空。"));
+    }
+    shell_open(&wide_str(target), target)
+}
+
+fn shell_open(file: &[u16], label: &str) -> Result<()> {
     const SW_SHOWNORMAL: i32 = 1;
     let operation = wide_str("open");
-    let file = path_wide(path);
     let result = unsafe {
         ShellExecuteW(
             0,
@@ -858,9 +880,11 @@ pub fn open_path(path: &Path) -> Result<()> {
             SW_SHOWNORMAL,
         )
     };
-    // ShellExecuteW 返回值 > 32 表示成功。
+    // ShellExecuteW 返回值 > 32 表示成功；≤ 32 是它自己的错误码（不是 LastError）。
     if result <= 32 {
-        return Err(Error::io_plain(std::io::Error::last_os_error()));
+        return Err(Error::unavailable(format!(
+            "系统没能打开 {label}（ShellExecuteW 返回 {result}）：缺少对应的启动器或协议处理器？"
+        )));
     }
     Ok(())
 }

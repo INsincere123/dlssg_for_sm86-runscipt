@@ -4,9 +4,13 @@
 //! 少让用户点。所以顺序是：
 //!
 //! 1. 内置定位（鸣潮 / 异环）：注册表卸载项 + 已知相对路径，命中即用模板
-//! 2. Steam：每个库的 `appmanifest_*.acf`（AppID / 名称 / installdir）
-//! 3. GOG：注册表逐游戏子键
-//! 4. Epic：`LauncherInstalled.dat` + `.item` 里的显示名
+//! 2. 内置游戏的浅层兜底：真机鸣潮的卸载项只有启动器（`C:\Program Files\Wuthering Waves`），
+//!    游戏本体在 `C:\Games\Wuthering Waves Game`——平台记录里没有这一行。于是按"目录名对上
+//!    模板里的文件夹名 + 那个目录里真的有渲染 EXE"在固定磁盘前几层再找一遍（有上限、
+//!    跳过系统目录）；找到多个就报歧义，绝不替用户挑
+//! 3. Steam：每个库的 `appmanifest_*.acf`（AppID / 名称 / installdir）
+//! 4. GOG：注册表逐游戏子键
+//! 5. Epic：`LauncherInstalled.dat` + `.item` 里的显示名
 //!
 //! 对平台给出的每个目录，再用 `discovery` 打分找渲染 EXE：**唯一可信（≥60 分且领先）**
 //! 就直接成为可添加的配置，否则进"需要确认"，绝不在多个候选里随便挑一个。
@@ -24,6 +28,13 @@ use launcher_core::preferences::GameProfile;
 const LIMITS: DiscoveryLimits = DiscoveryLimits {
     max_directories: 4_000,
     max_depth: 10,
+};
+
+/// 内置游戏浅层查找的预算：真机（C/D/E 三个固定磁盘）只读到 317 个目录、16 毫秒左右；
+/// 上限只是防止别人的机器上目录特别多时把扫描拖住。
+const SEARCH_LIMITS: builtin::SearchLimits = builtin::SearchLimits {
+    max_depth: 3,
+    max_directories: 4_000,
 };
 
 /// 可以直接添加的游戏。
@@ -85,16 +96,64 @@ pub fn scan(launcher_root: &Path, existing: &[(String, PathBuf)]) -> ScanResult 
         })
     };
 
-    // 1) 内置定位：注册表卸载项
+    // 1) 内置定位：注册表卸载项；注册表只登记启动器时，再按目录名浅层找一遍
     let entries = launcher_win::registry::uninstall_entries();
-    let located = builtin::locate(&entries);
+    let mut located = builtin::locate(&entries);
+    let drives = launcher_win::drives::fixed_drive_roots();
     for game in builtin::known_games() {
-        if !located.iter().any(|item| item.game.id == game.id) {
-            result.notes.push(format!(
+        if located.iter().any(|item| item.game.id == game.id) {
+            continue;
+        }
+        let entry = entries
+            .iter()
+            .find(|entry| builtin::entry_matches(game, entry));
+        let outcome = builtin::search_game_directory(game, &drives, SEARCH_LIMITS);
+        if let Some(directory) = outcome.unique_directory() {
+            located.push(Located {
+                game,
+                directory: directory.to_path_buf(),
+                launcher: builtin::launcher_path(game, entry, directory),
+                source: "浅层查找：目录名 + 渲染程序核对".to_owned(),
+            });
+            continue;
+        }
+        if outcome.directories.len() > 1 {
+            result.ambiguous.push(AmbiguousGame {
+                name: game.name.to_owned(),
+                directory: outcome.directories[0].clone(),
+                source: "浅层查找".to_owned(),
+                reason: format!(
+                    "找到 {} 个同名游戏目录，需要手动确认用哪个：{}",
+                    outcome.directories.len(),
+                    outcome
+                        .directories
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join("；")
+                ),
+            });
+            continue;
+        }
+        // 没找到：把现状写清楚，让用户手动「添加游戏」。
+        let mut note = if entry.is_some() {
+            format!(
+                "注册表里的「{}」没给出能核对通过的安装目录（多半只登记了启动器）；浅层查找也没找到 {}，需要手动「添加游戏」",
+                game.name, game.render_executable
+            )
+        } else {
+            format!(
                 "没在注册表里认出「{}」的安装目录，需要的话手动「添加游戏」",
                 game.name
-            ));
+            )
+        };
+        if let Some(rejected) = outcome.rejected.first() {
+            note.push_str(&format!("；同名目录里没有渲染程序：{}", rejected.display()));
         }
+        if outcome.truncated {
+            note.push_str("；浅层查找达到目录上限，可能没找全");
+        }
+        result.notes.push(note);
     }
     for item in located {
         // 同目录的旧记录（例如以前以 direct-… 加过的鸣潮）也算已存在，避免加出两份。
@@ -179,25 +238,29 @@ pub fn scan(launcher_root: &Path, existing: &[(String, PathBuf)]) -> ScanResult 
                     profile.proxy_index =
                         crate::settings_form::SettingsForm::recommended_proxy(&id, &game.directory);
                     if let Some(app_id) = game.app_id.clone() {
-                        match launcher_core::steam::launch_arguments(&app_id) {
-                            Ok(arguments) => {
-                                profile.app_id = Some(app_id);
-                                profile.launch_arguments = Some(arguments);
-                                // Steam 游戏必须用 steam.exe 启动；直接用游戏 EXE 会绕开 Steam。
-                                if let Some(steam) =
-                                    launcher_win::registry::steam_install_directory()
-                                {
-                                    let executable = steam.join("Steam.exe");
-                                    if executable.is_file() {
-                                        profile.launch_executable =
-                                            Some(executable.display().to_string());
-                                        profile.launcher_process_name =
-                                            Some("steam.exe".to_owned());
-                                    }
-                                }
-                            }
-                            Err(_) => continue,
-                        }
+                        let Ok(arguments) = launcher_core::steam::launch_arguments(&app_id) else {
+                            continue;
+                        };
+                        // Steam 游戏必须用 steam.exe 启动；直接用游戏 EXE 会绕开 Steam
+                        // （Steamworks 游戏还会让 Steam 重启自己，注入窗口直接错过）。
+                        // 找不到 Steam.exe 时不要生成一条"写着 Steam 却直接起 EXE"的档案。
+                        let Some(executable) = platform_launcher(&game.directory) else {
+                            result.ambiguous.push(AmbiguousGame {
+                                name: game.name.clone(),
+                                directory: game.directory.clone(),
+                                source: game.source.clone(),
+                                reason: "是 Steam 游戏，但找不到 Steam.exe，无法按 Steam 启动"
+                                    .to_owned(),
+                            });
+                            continue;
+                        };
+                        profile.app_id = Some(app_id);
+                        profile.launch_arguments = Some(arguments);
+                        profile.launch_executable = Some(executable.display().to_string());
+                        profile.launcher_process_name = Some("steam.exe".to_owned());
+                    } else if let Some(app_name) = game.epic_app_name.clone() {
+                        // Epic 游戏由 Epic 启动器按 URI 拉起，档案只需要 AppName。
+                        profile.epic_app_name = Some(app_name);
                     }
                     result.ready.push(ReadyGame {
                         profile,
@@ -211,11 +274,23 @@ pub fn scan(launcher_root: &Path, existing: &[(String, PathBuf)]) -> ScanResult 
                     reason: if outcome.candidates.is_empty() {
                         "没找到 x64 游戏程序".to_owned()
                     } else {
-                        format!(
-                            "有 {} 个候选但没有唯一可信项（最高 {} 分）",
-                            outcome.candidates.len(),
-                            outcome.candidates[0].score
-                        )
+                        // 置信度只在内部用来判断"能不能直接加"，不显示分数。
+                        let base = format!(
+                            "有 {} 个候选，需要手动确认渲染程序",
+                            outcome.candidates.len()
+                        );
+                        // 平台游戏确认完就走平台启动（Steam 的 AppID / Epic 的 AppName 都从清单来）。
+                        let platform = if game.app_id.is_some() {
+                            Some("Steam")
+                        } else if game.epic_app_name.is_some() {
+                            Some("Epic")
+                        } else {
+                            None
+                        };
+                        match platform {
+                            Some(name) => format!("{base}（添加后按 {name} 启动）"),
+                            None => base,
+                        }
                     },
                 }),
             },
@@ -251,6 +326,24 @@ fn auto_add_evidence(candidate: &launcher_core::discovery::RendererCandidate) ->
         }
     }
     None
+}
+
+/// Steam 游戏要用的 `Steam.exe`：先注册表（主库），再从游戏目录自己的库推。
+///
+/// 注册表读不到 `SteamPath` 时（便携版、换过盘），游戏目录自己在
+/// `<库>\steamapps\common\` 下面，库根就有 `Steam.exe`。两个来源都没有时返回 `None`：
+/// 宁可不加，也不能生成一条"写着 Steam 却直接起 EXE"的档案。
+fn platform_launcher(directory: &Path) -> Option<PathBuf> {
+    let from_registry =
+        launcher_win::registry::steam_install_directory().map(|steam| steam.join("Steam.exe"));
+    platform_launcher_with(from_registry, directory)
+}
+
+fn platform_launcher_with(from_registry: Option<PathBuf>, directory: &Path) -> Option<PathBuf> {
+    from_registry.filter(|path| path.is_file()).or_else(|| {
+        launcher_core::steam::install_of_directory(directory)
+            .and_then(|install| launcher_core::steam::steam_executable_for(&install.steamapps))
+    })
 }
 
 /// Steam 游戏用 `steam-<AppID>`，其它用目录推导的稳定 ID。
@@ -313,6 +406,7 @@ mod tests {
             directory: PathBuf::from(r"D:\Steam\steamapps\common\BlackMythWukong"),
             source: "Steam".to_owned(),
             app_id: Some("2358720".to_owned()),
+            epic_app_name: None,
             launch_mode: "Steam".to_owned(),
         };
         assert_eq!(profile_id(&game), "steam-2358720");
@@ -325,6 +419,7 @@ mod tests {
             directory: PathBuf::from(r"C:\Games\PBZ"),
             source: "GOG".to_owned(),
             app_id: None,
+            epic_app_name: None,
             launch_mode: "Direct".to_owned(),
         };
         let id = profile_id(&game);
@@ -402,11 +497,18 @@ mod tests {
         println!("{}", result.summary());
         for ready in &result.ready {
             println!(
-                "可添加：{} → {}（{}；渲染 {}；代理 {}）",
+                "可添加：{} → {}（{}；渲染 {}；启动器 {}；配置目录 {}；会话 {}；代理 {}）",
                 ready.profile.name,
                 ready.profile.directory.display(),
                 ready.source,
                 ready.profile.render_executable.as_deref().unwrap_or("?"),
+                ready
+                    .profile
+                    .launch_executable
+                    .as_deref()
+                    .unwrap_or("（未识别）"),
+                ready.profile.config_dir.as_deref().unwrap_or("（空）"),
+                ready.profile.session_policy.as_deref().unwrap_or("（空）"),
                 ready.profile.proxy_index
             );
         }
@@ -422,6 +524,24 @@ mod tests {
         for note in &result.notes {
             println!("说明：{note}");
         }
+        // 顺便量一下浅层兜底的代价：它是注册表认不出内置游戏时唯一会读到磁盘外层的步骤。
+        let drives = launcher_win::drives::fixed_drive_roots();
+        let started = std::time::Instant::now();
+        let outcome = builtin::search_game_directory(&builtin::WUTHERING, &drives, SEARCH_LIMITS);
+        println!(
+            "浅层查找：固定磁盘 {} 个（{}），读过 {} 个目录，用时 {:?}，截断 {}，命中 {:?}，排除 {:?}",
+            drives.len(),
+            drives
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join("、"),
+            outcome.visited,
+            started.elapsed(),
+            outcome.truncated,
+            outcome.directories,
+            outcome.rejected
+        );
     }
 
     #[test]
@@ -440,5 +560,44 @@ mod tests {
         assert!(text.contains("可添加 0 个"), "{text}");
         assert!(text.contains("需要确认 1 个"), "{text}");
         assert!(text.contains("没有 GOG 记录"), "{text}");
+    }
+
+    #[test]
+    fn a_steam_game_falls_back_to_the_library_steam_exe() {
+        let root =
+            std::env::temp_dir().join(format!("dlssg-scan-{}-steam-launcher", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let steamapps = root.join("steamapps");
+        let game = steamapps.join("common").join("PBZ");
+        std::fs::create_dir_all(&game).expect("游戏目录");
+        std::fs::write(
+            steamapps.join("appmanifest_4115450.acf"),
+            "\"AppState\"\n{\n\t\"appid\"\t\t\"4115450\"\n\t\"name\"\t\t\"Phantom Blade Zero\"\n\
+             \t\"installdir\"\t\t\"PBZ\"\n}\n",
+        )
+        .expect("清单");
+        std::fs::write(root.join("Steam.exe"), b"MZ").expect("Steam.exe");
+
+        // 注册表没给：从游戏自己的库推出来
+        let found = platform_launcher_with(None, &game).expect("库根应能找到 Steam.exe");
+        assert!(found.ends_with("Steam.exe"), "{}", found.display());
+        // 注册表给了一个不存在的路径：不能当成可用
+        assert_eq!(
+            platform_launcher_with(Some(root.join("nope.exe")), &game),
+            Some(found.clone())
+        );
+        // 注册表给的是真文件：优先用它
+        let other = root.join("Other.exe");
+        std::fs::write(&other, b"MZ").expect("另一个启动程序");
+        assert_eq!(
+            platform_launcher_with(Some(other.clone()), &game),
+            Some(other)
+        );
+        // 普通目录、两个来源都没有：必须报 None，不能编一个启动方式
+        let plain = root.join("plain");
+        std::fs::create_dir_all(&plain).expect("普通目录");
+        assert!(platform_launcher_with(None, &plain).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1,4 +1,4 @@
-﻿# PARITY.md — 行为等价契约清单（M0 冻结）
+# PARITY.md — 行为等价契约清单（M0 冻结）
 
 - 文档版本：v1.0
 - 日期：2026-11-22
@@ -51,7 +51,7 @@
 | 互斥 | 名称 | identity 算法 | 等待 |
 |---|---|---|---|
 | 部署/恢复 | `Global\DLSSG-Deployment-<identity>` | `UPPERHEX(SHA256(UTF8(GetFullPath(renderDir).TrimEnd('\').ToLowerInvariant())))` | `WaitOne(0)`，抢不到立即报错 |
-| 配置写入 | `Global\DLSSG-Config-<identity>` | 同上（同一 identity） | `WaitOne(0)` |
+| 配置写入 | `Global\DLSSG-Config-<identity>` | 同样的归一化和哈希算法，输入为实际 `Engine.ini` 路径 | `WaitOne(0)` |
 | `启动配置.ini` 写回 | `Local\DLSSG-LauncherConfig-<id>` | `UPPERHEX(SHA256(UTF8(GetFullPath(iniPath).ToLowerInvariant())))`，**不 TrimEnd** | `WaitOne(5000)`，超时报错 |
 
 - `AbandonedMutexException` 一律视为"已获得"。
@@ -134,6 +134,14 @@
 | 异环 | 首次游戏进程退出即恢复 |
 | Steam / Direct | 等待**全部**目标进程退出；启动最多 120 秒，超时正常恢复；退出后再等 3 秒关闭宽限 |
 
+Rust 会话按完整渲染 EXE 路径观察。Steam、Epic 和通用 Direct 启动上限为 120 秒。
+手动恢复同时检查独立官方启动器。无法核验同名候选路径时保留部署。新记录的可选
+`Processes` 字段保存本次目标，旧记录通过原档案补足。中止信号仅交给对应的部署会话。
+
+Rust 界面给每次引擎交接分配请求 ID，子进程报告同时携带请求 ID、游戏 ID、操作和 PID。
+启动确认在部署与启动请求发出后单独写入；界面凭本次确认决定是否收进托盘。
+操作结论以本次报告和子进程退出状态共同判定。普通 CLI 的报告格式保持兼容。
+
 - 现有实现：`Run-*.ps1` 的主循环 + `LauncherSession.ps1`。
 - 约束：**不允许**为了复用而统一这三条策略（仓库 `AGENTS.md` 明文要求）。
 
@@ -196,11 +204,13 @@
 | N-1 | 单会话 `Global\DlssgSession`，第二款游戏点启动时明确拒绝 | 新增 |
 | N-2 | 复用已在运行的官方启动器，按完整 EXE 路径核对；游戏已在运行仍拒绝 | 新增（PS 只按进程名判断是否已启动） |
 | N-3 | 生成的运行时 INI 带身份标记行 `; dlssg-launcher-config=<uuid>` | 新增，用于无记录回收 |
-| N-4 | 档案字段 `EngineHost ∈ {none, UE4, UE5}`；`none` 不托管 `Engine.ini` | 替换 UE 自动识别（D-4） |
-| N-5 | `sr` 分层断言：仅 `SuperResolution.Mode ≠ Off` 要求 `sr\*` | 放宽现有硬断言（D-5） |
+| N-4 | 档案字段 `engine_host ∈ {none, UE4, UE5}` | 仅已确认 UE4／UE5 可选画质和部署 `Engine.ini` |
+| N-5 | `SuperResolution.Mode ≠ Off` 时要求 `sr\sr_kernels.dll` 和 `sr\nvngx_dlss.dll`，界面、预检和打包共用同一份清单 | `Off` 允许缺少这两个文件（D-5） |
 | N-6 | 便携包 `PackageType` 取值改为 `1=基础包 / 2=sr 配件` | 旧 0–4 废弃 |
 | N-7 | 运行时 INI 生成**完整 12 键** | 现有模板只有 8 键（D-2） |
 | N-8 | 默认值 `MaxGeneratedFrames=3`、`Optimized=1`、`Level=1` | 现有模板是 5 / 2 / 2（D-2） |
+| N-9 | 平台游戏必须由平台拉起：`launch_mode=Steam` 必须解析出 `Steam.exe` 与合法 AppID（缺 AppID 拒绝规划，不退回直接起 EXE）；扫描与手动添加都把 Steam 库里的目录写成 `steam.exe -applaunch <AppID>` | 新增（旧实现缺 `launch_executable` 时退回直接起渲染 EXE；Steamworks 游戏会自己要求 Steam 重启，部署在真正在跑的进程出现前就被恢复） |
+| N-10 | 平台游戏必须由平台拉起（Epic）：`launch_mode=Epic` 必须解析出 `AppName`，启动走 `com.epicgames.launcher://apps/<AppName>?action=launch&silent=true`（ShellExecuteW），缺 AppName 拒绝规划；扫描与手动添加按 `LauncherInstalled.dat` 写 AppName；GOG 保持 Direct（DRM-free，直接起 EXE 是正常方式） | 新增（同 N-9：直接起 EXE 会绕开 Epic 的归属校验/在线服务） |
 
 ## 3. 三家游戏脚本的重复函数：不能盲目合并
 
@@ -246,12 +256,12 @@ Rust 侧：按 `gameId` 声明"临时文件名前缀 + 接受的旧文本集合"
 | D-1 | `active.json` 只保证**字段级**等价，不复刻 PS `ConvertTo-Json -Depth 12` 的缩进（`"Key":  value` 双空格、4 空格层级、空数组跨行） | 该文件只由本程序读写；复刻 PS 序列化形态没有收益，反而限制实现 | 旧 PS 不读新记录（单向兼容，`rust开发.md` §2.9）；fixtures 保留 PS 实际形态作参考 |
 | D-2 | 运行时 INI 改为完整 12 键，默认值 `3 / 1 / 1`（现有模板 8 键、`5 / 2 / 2`） | 与 0.4.2 发行配置 `dlssg_sm86.ini` 对齐；缺键依赖默认值会随上游版本漂移 | **行为变化**：6X→4X、有损档→逐位一致档。M6 真机确认画面/性能；M1 用 golden 锁死文本 |
 | D-3 | 偏好目录改名 `%LOCALAPPDATA%\DlssgLauncher\<16hex>` | 程序更名，避免与旧 WinForms 入口互相覆盖 | 旧 `DlssgSteamLauncher` 只读兼容；首次启动可提示一次性迁移 |
-| D-4 | 删除 UE 自动识别（C# `Add-Type` 探测、后台任务、冲突校准 UI） | 见 `rust开发.md` 2.5：靠声明不靠探测 | 填错 UE 版本无兜底；界面需明示 |
+| D-4 | Rust 在独立的「引擎」入口提供后台识别与手动校准 | 结果只回写原档案，证据冲突或缺失时保留原声明 | 画质保存核对该档案的已确认引擎、配置源与实际配置目录 |
 | D-5 | `sr` 资源按需（`Mode=Off` 允许缺失） | 172 MB 不值得为不用超分的人承担 | 组件在 `Mode=Off` 时是否仍探测 `sr` 文件**未验证**（§6-3） |
 | D-6 | 单会话（`Global\DlssgSession`） | 见 `rust开发.md` 2.3 | 同时开两款游戏的用法失效，需明确提示 |
 | D-7 | 便携包不再含 `.ps1`/`.bat`，`PackageType` 语义改为基础包/配件 | 入口合并为一个 EXE | 旧包脚本不可用；说明需重写 |
 | D-8 | 恢复时旧 PS 记录里的 0.4.2 诊断 INI **按旧模板识别**，新生成用 12 键 | 旧链接必须能回收 | 识别集合必须包含 `templates/**` 全部 8 份模板
-| D-9 | 恢复收尾的残留检查由 core 的 `resources::assert_resources_removed` 提供，PS 在删记录前内联调用 | 调用方必须显式执行，否则可能带着残留删记录 | `tests/step10_11_restore.rs` 往返用例断言 |
+| D-9 | Rust 引擎在持锁状态下调用 `resources::assert_resources_removed`，通过后才删除实际命中的记录 | 手动恢复、自动恢复与回滚共用收尾流程，失败保留记录 | `step10_11_restore.rs` 与引擎恢复回归用例 |
 | D-10 | `package-manifest.json` 每个条目多一个 `Package`（base / sr）字段，其余字段与 PS 完全一致 | 便携包按"基础包 + sr 配件"拆发；旧工具只用 `Path/Length/SHA256`，不会误解 | `export::tests` 校验键名与往返 |（C7） |
 
 ## 5. Golden 样本
@@ -285,3 +295,5 @@ Rust 侧：按 `gameId` 声明"临时文件名前缀 + 接受的旧文本集合"
 | 版本 | 日期 | 说明 |
 |---|---|---|
 | v1.0 | 2026-11-22 | M0 首版：14 条兼容契约 + 8 条新增规则 + 3 组重复函数差异 + 8 条有意偏离 + 6 项未验证 |
+| v1.1 | 2026-11-23 | 新增 N-9（平台游戏必须由平台拉起）：`launch_mode=Steam` 缺 AppID/`Steam.exe` 时拒绝规划；扫描/手动添加都按 Steam 清单写启动方式 |
+| v1.2 | 2026-11-23 | 新增 N-10：Epic 档案按 `com.epicgames.launcher://` 拉起（缺 AppName 拒绝规划），扫描/手动添加按 `LauncherInstalled.dat` 识别；GOG 保持 Direct |

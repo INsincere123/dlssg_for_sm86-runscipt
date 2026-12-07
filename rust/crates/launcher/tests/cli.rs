@@ -3,9 +3,26 @@
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 // 单会话是机器级互斥：涉及会话锁的用例必须串行。
 static SESSION_LOCK: Mutex<()> = Mutex::new(());
+
+/// 等机器级的单会话锁空出来（最多 30 秒）。
+///
+/// 这把锁不只测试在用：用户开着的启动器窗口、真在跑的游戏会话都会占着它
+/// （`Global\DlssgSession`）。占着时引擎会按设计返回 `session-busy`，
+/// 用例若直接开跑就会把"别人正在跑游戏"误判成失败（真机 2026-11-23 遇到过）。
+fn wait_for_free_session() {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while launcher_win::session_active() {
+        assert!(
+            Instant::now() < deadline,
+            "等待单会话锁超时：本机还有引擎或游戏会话在跑，稍后重试"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
 
 fn binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_DlssgLauncher"))
@@ -70,6 +87,26 @@ fn engine_fixture(name: &str) -> (PathBuf, PathBuf) {
     (root, preferences)
 }
 
+fn process_fixture_journal(root: &std::path::Path, render: PathBuf, session: &str) -> PathBuf {
+    use launcher_core::journal::{DeploymentProcesses, Journal};
+    use launcher_core::journal_store;
+
+    let path = root.join(journal_store::state_relative_path("fixture"));
+    let mut journal =
+        Journal::from_json(&launcher_core::fixtures::read_text("journal/01-new.json")).unwrap();
+    journal.session = session.to_owned();
+    journal.render = render.parent().unwrap().display().to_string();
+    journal.engine = String::new();
+    journal.runtime = String::new();
+    journal.backup = String::new();
+    journal.processes = Some(DeploymentProcesses {
+        render,
+        launchers: vec![],
+    });
+    journal_store::save_atomic(&path, &journal).unwrap();
+    path
+}
+
 #[test]
 fn engine_check_writes_a_report_without_a_console_window() {
     let directory = scratch("check");
@@ -89,6 +126,198 @@ fn engine_check_writes_a_report_without_a_console_window() {
     );
     assert!(text.contains("\"elevated\": "), "{text}");
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn manual_restore_checks_render_path_and_stop_only_ends_the_target() {
+    let (root, preferences) = engine_fixture("verified-processes");
+    let render = root.join("game/Project/Binaries/Win64/Game-Win64-Shipping.exe");
+    let other_dir = root.join("other");
+    std::fs::create_dir(&other_dir).unwrap();
+    let same_name = other_dir.join(render.file_name().unwrap());
+    let helper = render.with_file_name("Updater.exe");
+    for path in [&render, &same_name, &helper] {
+        std::fs::copy(binary(), path).unwrap();
+    }
+    let mut children: Vec<_> = [&render, &same_name, &helper]
+        .into_iter()
+        .map(|path| {
+            Command::new(path)
+                .args(["--engine", "check", "--sleep-ms", "15000"])
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+
+    let session = format!("a{:031x}", std::process::id());
+    let journal_path = process_fixture_journal(&root, render, &session);
+    let before = std::fs::read(&journal_path).unwrap();
+
+    let report = root.join("report.json");
+    let invoke = |action| {
+        let status = run(&[
+            "--engine",
+            action,
+            "--game",
+            "fixture",
+            "--root",
+            root.to_str().unwrap(),
+            "--preferences",
+            preferences.to_str().unwrap(),
+            "--report",
+            report.to_str().unwrap(),
+        ]);
+        let result =
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(&report).unwrap()).unwrap();
+        (status, result)
+    };
+    let (blocked_status, blocked) = invoke("restore");
+    let retained = std::fs::read(&journal_path).unwrap();
+    let (stopped_status, stopped) = invoke("stop");
+    let exited: Vec<_> = children
+        .iter_mut()
+        .map(|child| child.try_wait().unwrap().is_some())
+        .collect();
+    for child in &mut children {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    assert_eq!(blocked_status.code(), Some(2));
+    assert!(
+        blocked["error"]
+            .as_str()
+            .unwrap()
+            .contains("目标进程仍在运行"),
+        "{blocked}"
+    );
+    assert_eq!(before, retained);
+    assert!(stopped_status.success(), "{stopped}");
+    assert_eq!(stopped["killed"], 1);
+    assert_eq!(exited, vec![true, false, false]);
+    assert!(!journal_path.exists());
+}
+
+#[test]
+fn stop_signals_a_waiting_session_before_reporting_recovery() {
+    use launcher_win::activate::SessionCancellation;
+
+    let (root, preferences) = engine_fixture("cancel-waiting");
+    let session = format!("b{:031x}", std::process::id());
+    let render = root.join("game/Project/Binaries/Win64/Game-Win64-Shipping.exe");
+    let journal = process_fixture_journal(&root, render, &session);
+    let cancellation = SessionCancellation::create(&session).unwrap();
+    let engine_root = root.clone();
+    let receiver = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !cancellation.requested() {
+            assert!(Instant::now() < deadline, "等待会话未收到中止信号");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        run(&[
+            "--engine",
+            "restore",
+            "--game",
+            "fixture",
+            "--root",
+            engine_root.to_str().unwrap(),
+        ])
+    });
+    let report = root.join("stop.json");
+    let stopped = run(&[
+        "--engine",
+        "stop",
+        "--game",
+        "fixture",
+        "--root",
+        root.to_str().unwrap(),
+        "--preferences",
+        preferences.to_str().unwrap(),
+        "--report",
+        report.to_str().unwrap(),
+    ]);
+    assert!(receiver.join().unwrap().success());
+    assert!(stopped.success());
+    let result: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+    assert_eq!(result["killed"], 0);
+    assert_eq!(result["restored"], true);
+    assert!(!journal.exists());
+}
+
+#[test]
+fn ui_restore_carries_the_request_identity_on_success_and_failure() {
+    let (root, preferences) = engine_fixture("ui-restore");
+    let render = root.join("game/Project/Binaries/Win64/Game-Win64-Shipping.exe");
+    let journal = process_fixture_journal(&root, render, "11111111111111111111111111111111");
+    for (request, expected) in [
+        ("22222222222222222222222222222222", "completed"),
+        ("33333333333333333333333333333333", "failed"),
+    ] {
+        let report = root.join(format!("ui-restore-{request}.json"));
+        let child = Command::new(binary())
+            .args([
+                "--engine",
+                "restore",
+                "--game",
+                "fixture",
+                "--ui-request",
+                request,
+                "--root",
+                root.to_str().unwrap(),
+                "--preferences",
+                preferences.to_str().unwrap(),
+                "--report",
+                report.to_str().unwrap(),
+            ])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let status = child.wait_with_output().unwrap().status;
+        let result: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+        assert_eq!(status.success(), expected == "completed");
+        assert_eq!(result["request"]["id"], request);
+        assert_eq!(result["request"]["game"], "fixture");
+        assert_eq!(result["request"]["command"], "restore");
+        assert_eq!(result["pid"], pid);
+        assert_eq!(result["outcome"]["status"], expected);
+        assert!(!report.with_extension("accepted.json").exists());
+    }
+    assert!(!journal.exists());
+}
+
+#[test]
+fn busy_ui_run_emits_only_a_bound_terminal_result() {
+    let _tests = SESSION_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    wait_for_free_session();
+    let _session = launcher_win::acquire_single_session(Duration::ZERO)
+        .unwrap()
+        .expect("预占会话锁");
+    let root = scratch("ui-busy");
+    let report = root.join("ui-run.json");
+    let request = "44444444444444444444444444444444";
+    let status = run(&[
+        "--engine",
+        "run",
+        "--game",
+        "fixture",
+        "--ui-request",
+        request,
+        "--root",
+        root.to_str().unwrap(),
+        "--report",
+        report.to_str().unwrap(),
+    ]);
+    let result: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+    assert_eq!(status.code(), Some(6));
+    assert_eq!(result["request"]["id"], request);
+    assert_eq!(result["outcome"]["status"], "session-busy");
+    assert!(!report.with_extension("accepted.json").exists());
+    assert!(!root.join(".state").exists());
 }
 
 #[test]
@@ -192,6 +421,7 @@ fn dry_run_reports_the_plan_without_touching_anything() {
     let _guard = SESSION_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    wait_for_free_session();
     let (root, preferences) = engine_fixture("plan");
     let report = root.join("plan.json");
     let status = run(&[
@@ -235,6 +465,7 @@ fn deploy_and_restore_a_fake_game_without_launching() {
     let _guard = SESSION_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    wait_for_free_session();
     let (root, preferences) = engine_fixture("deploy");
     let engine = root.join("game/Project/Saved/Config/Windows/Engine.ini");
     let report = root.join("run.json");
@@ -282,8 +513,9 @@ fn launch_wait_and_restore_a_fake_game() {
     let _guard = SESSION_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    wait_for_free_session();
     let (root, preferences) = engine_fixture("launch");
-    // 用自身扮演游戏进程：--sleep-ms 让它活 1200ms 再退出。
+    // 用自身扮演游戏进程：check 的 --sleep-ms 让它活 1200ms 再退出。
     let self_exe = binary();
     let fake_render = root.join("game/Project/Binaries/Win64/Game-Win64-Shipping.exe");
     std::fs::copy(&self_exe, &fake_render).expect("复制自身作为假游戏");
@@ -291,7 +523,7 @@ fn launch_wait_and_restore_a_fake_game() {
     let preferences_text = std::fs::read_to_string(&preferences).expect("偏好");
     let preferences_text = preferences_text.replace(
         "\"id\":\"fixture\"",
-        "\"id\":\"nte\",\"launch_arguments\":[\"--sleep-ms\",\"1200\"]",
+        "\"id\":\"nte\",\"launch_arguments\":[\"--engine\",\"check\",\"--sleep-ms\",\"1200\"]",
     );
     std::fs::write(&preferences, preferences_text).expect("改偏好");
     std::fs::create_dir_all(root.join("配置/nte")).expect("配置源目录");
@@ -349,6 +581,7 @@ fn second_session_is_refused_while_the_first_holds_the_lock() {
     let _guard = SESSION_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    wait_for_free_session();
     let (root, preferences) = engine_fixture("session");
     let root_arg = root.to_string_lossy().into_owned();
     let preferences_arg = preferences.to_string_lossy().into_owned();
@@ -411,6 +644,7 @@ fn running_launcher_is_detected_and_reported() {
     let _guard = SESSION_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    wait_for_free_session();
     let (root, preferences) = engine_fixture("reuse");
     let root_arg = root.to_string_lossy().into_owned();
     let preferences_arg = preferences.to_string_lossy().into_owned();

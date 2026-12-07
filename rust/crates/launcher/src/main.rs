@@ -10,8 +10,10 @@
 mod about;
 mod add_game;
 mod engine;
+mod gpu;
 mod handoff;
-mod restore_result;
+mod icon;
+mod rename;
 mod scan;
 mod settings_form;
 mod tray;
@@ -39,9 +41,7 @@ fn main() -> ExitCode {
                 Failure::NotImplemented(message) => (EXIT_NOT_IMPLEMENTED, message),
             };
             eprintln!("{message}");
-            if let Some(path) = report_path_from_env() {
-                write_report(Some(&path), &error_report(message));
-            }
+            report_failure(message);
             ExitCode::from(code)
         }
     }
@@ -83,17 +83,14 @@ impl Preview {
     }
 
     /// 恢复结果窗的内容（示例文本，只用于核对排版）。
-    pub fn restore_outcome(self) -> Option<restore_result::RestoreOutcome> {
+    pub fn restore_outcome(self) -> Option<(bool, &'static str, &'static str)> {
         match self {
-            Self::RestoreOk => Some(restore_result::RestoreOutcome::Restored {
-                message: "已恢复 5 项：engineLink、backup、runtime、storage、link（示例）"
-                    .to_owned(),
-            }),
-            Self::RestoreFail => Some(restore_result::RestoreOutcome::Failed {
-                error:
-                    "恢复失败：备份校验失败（示例）。\n原始文件保留在 .state 下，未删除任何内容。"
-                        .to_owned(),
-            }),
+            Self::RestoreOk => Some((true, "恢复原状完成", "已恢复 5 项（示例）。")),
+            Self::RestoreFail => Some((
+                false,
+                "恢复原状失败",
+                "备份校验失败（示例）。部署记录与备份已保留。",
+            )),
             _ => None,
         }
     }
@@ -145,7 +142,7 @@ impl Preview {
                         r"D:\SteamLibrary\steamapps\common\NBA 2K27",
                     ),
                     source: "Steam 库 D:\\SteamLibrary".to_owned(),
-                    reason: "有 2 个候选但没有唯一可信项（最高 0 分）".to_owned(),
+                    reason: "有 2 个候选，需要手动确认渲染程序".to_owned(),
                 },
                 scan::AmbiguousGame {
                     name: "Risk of Rain 2".to_owned(),
@@ -168,6 +165,7 @@ struct Arguments {
     engine: Option<String>,
     report: Option<PathBuf>,
     game: Option<String>,
+    ui_request_id: Option<String>,
     elevate: bool,
     hold_ms: u64,
     launcher_name: Option<String>,
@@ -175,8 +173,22 @@ struct Arguments {
     skip_launch: bool,
     root: Option<PathBuf>,
     preferences: Option<PathBuf>,
+    /// 显卡名称切换子命令（`apply` / `restore` / `reset-state` / `status`）。
+    gpu: Option<String>,
+    /// 显卡名称切换的目标名（`--gpu apply` 用）。
+    name: Option<String>,
     /// 测试辅助：什么都不做，睡这么多毫秒后退出（扮演"假游戏进程"）。
     sleep_ms: u64,
+}
+
+impl Arguments {
+    fn ui_request(&self) -> Option<handoff::Request> {
+        Some(handoff::Request {
+            id: self.ui_request_id.clone()?,
+            game: self.game.clone()?,
+            command: handoff::Command::parse(self.engine.as_deref()?)?,
+        })
+    }
 }
 
 fn next_value(arguments: &[String], index: usize, flag: &str) -> Result<String, Failure> {
@@ -191,6 +203,7 @@ fn parse(arguments: &[String]) -> Result<Arguments, Failure> {
         engine: None,
         report: None,
         game: None,
+        ui_request_id: None,
         elevate: false,
         hold_ms: 0,
         launcher_name: None,
@@ -198,6 +211,8 @@ fn parse(arguments: &[String]) -> Result<Arguments, Failure> {
         skip_launch: false,
         root: None,
         preferences: None,
+        gpu: None,
+        name: None,
         sleep_ms: 0,
     };
     let mut index = 0;
@@ -207,12 +222,29 @@ fn parse(arguments: &[String]) -> Result<Arguments, Failure> {
                 parsed.engine = Some(next_value(arguments, index, "--engine")?);
                 index += 2;
             }
+            "--gpu" => {
+                parsed.gpu = Some(next_value(arguments, index, "--gpu")?);
+                index += 2;
+            }
+            "--name" => {
+                parsed.name = Some(next_value(arguments, index, "--name")?);
+                index += 2;
+            }
             "--report" => {
                 parsed.report = Some(PathBuf::from(next_value(arguments, index, "--report")?));
                 index += 2;
             }
             "--game" => {
                 parsed.game = Some(next_value(arguments, index, "--game")?);
+                index += 2;
+            }
+            "--ui-request" => {
+                let id = next_value(arguments, index, "--ui-request")?;
+                if !launcher_core::journal::is_valid_session(&id) || parsed.ui_request_id.is_some()
+                {
+                    return Err(Failure::Usage("交接请求 ID 无效。".to_owned()));
+                }
+                parsed.ui_request_id = Some(id);
                 index += 2;
             }
             "--root" => {
@@ -262,22 +294,49 @@ fn parse(arguments: &[String]) -> Result<Arguments, Failure> {
             other => return Err(Failure::Usage(format!("未知参数：{other}"))),
         }
     }
+    if parsed.ui_request_id.is_some()
+        && (parsed.ui_request().is_none() || parsed.report.is_none() || parsed.gpu.is_some())
+    {
+        return Err(Failure::Usage(
+            "交接请求需要引擎操作、游戏 ID 与报告路径。".to_owned(),
+        ));
+    }
+    if parsed.ui_request_id.is_some() && (parsed.dry_run || parsed.skip_launch) {
+        return Err(Failure::Usage(
+            "正式交接请求不能使用模拟运行参数。".to_owned(),
+        ));
+    }
     Ok(parsed)
 }
 
 fn run() -> Result<u8, Failure> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    // 图形入口自己解析参数，绝不落到引擎的参数校验里。
+    match arguments.as_slice() {
+        [] => return tray::run(),
+        [mode, pid] if mode == "--tray-gui" => {
+            let pid = pid
+                .parse::<u32>()
+                .map_err(|_| Failure::Usage("无法识别托盘进程 ID。".into()))?;
+            return run_gui(&[], Some(pid));
+        }
+        _ => {}
+    }
+    // 图形入口自己解析参数，绝不落到引擎/显卡的参数校验里。
     if !arguments
         .iter()
-        .any(|value| value == "--engine" || value == "--version")
+        .any(|value| value == "--engine" || value == "--version" || value == "--gpu")
     {
-        return run_gui(&arguments);
+        return run_gui(&arguments, None);
     }
     let parsed = parse(&arguments)?;
+    if let Some(action) = parsed.gpu.clone() {
+        return gpu_command(&parsed, &action);
+    }
     let Some(command) = parsed.engine.as_deref() else {
         return Err(Failure::Usage(
-            "用法：--engine check|run|restore [--game <id>] [--report <json>]".to_owned(),
+            "用法：--engine check|run|restore [--game <id>] [--report <json>]；\
+             或 --gpu status|apply|restore|reset-state [--name <名称>] [--report <json>]"
+                .to_owned(),
         ));
     };
     match command {
@@ -290,6 +349,10 @@ fn run() -> Result<u8, Failure> {
         }
         "check" if parsed.elevate => check_elevated(&parsed),
         "check" => {
+            // 隔离会话测试用本程序模拟有一定寿命的渲染进程。
+            if parsed.sleep_ms != 0 {
+                std::thread::sleep(std::time::Duration::from_millis(parsed.sleep_ms));
+            }
             let report = format!(
                 concat!(
                     "{{\n",
@@ -322,19 +385,43 @@ fn run() -> Result<u8, Failure> {
                     .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
                     .unwrap_or_default()
             });
-            let message = engine::restore_existing(&root, &game, parsed.dry_run)
+            let preferences = engine_preferences(&parsed, &root).ok();
+            let profile = preferences
+                .as_ref()
+                .and_then(|preferences| preferences.find(&game));
+            let message = engine::restore_existing(&root, &game, parsed.dry_run, profile)
                 .map_err(|error| Failure::Usage(format!("恢复失败：{error}")))?;
-            write_report(
-                parsed.report.as_deref(),
-                &format!(
-                    "{{\n  \"code\": \"restored\",\n  \"game\": \"{game}\",\n  \"message\": \"{}\"\n}}\n",
-                    message.replace('"', "'")
-                ),
-            );
+            let report = serde_json::json!({
+                "code": "restored",
+                "game": game,
+                "message": message,
+            });
+            let report = serde_json::to_string_pretty(&report)
+                .map_err(|error| Failure::Usage(format!("生成恢复报告失败：{error}")))?;
+            write_engine_result(&parsed, handoff::Outcome::Completed { message }, &report)?;
             Ok(EXIT_OK)
         }
         other => Err(Failure::Usage(format!("未知子命令：--engine {other}"))),
     }
+}
+
+/// `--gpu <动作>`：显卡名称切换。
+///
+/// **成功与失败都要写报告**：这个子进程是 `windows` 子系统、提权后没有控制台，
+/// 界面（和被拉起的父进程）只能从报告里拿结果。退出码只是给命令行排查用的。
+fn gpu_command(parsed: &Arguments, action: &str) -> Result<u8, Failure> {
+    let Some(kind) = gpu::Action::parse(action) else {
+        return Err(Failure::Usage(format!(
+            "未知的 --gpu 子命令：{action}（可用：status / apply / restore / reset-state）"
+        )));
+    };
+    let report = gpu::execute(kind, parsed.name.as_deref());
+    write_report(parsed.report.as_deref(), &report.to_json());
+    Ok(if report.ok {
+        EXIT_OK
+    } else {
+        EXIT_CHILD_FAILED
+    })
 }
 
 /// `--engine stop`：强行结束该游戏的进程，然后（必要时）恢复原状。
@@ -352,26 +439,39 @@ fn engine_stop(parsed: &Arguments) -> Result<u8, Failure> {
             .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
             .unwrap_or_default()
     });
-    // 偏好跟着"启动器安装位置"走，不跟 `--root`（与 engine_run 一致）。
+    let preferences = engine_preferences(parsed, &root)
+        .map_err(|error| Failure::Usage(format!("读不到偏好：{error}")))?;
+    let profile = preferences
+        .find(&game)
+        .ok_or_else(|| Failure::Usage(format!("偏好里没有这个游戏：{game}")))?;
+
+    let summary = engine::stop(&root, profile, std::time::Duration::from_secs(8))
+        .map_err(|error| Failure::Usage(format!("结束并恢复失败：{error}")))?;
+    let report = summary.to_json();
+    write_engine_result(
+        parsed,
+        handoff::Outcome::Completed {
+            message: summary.message,
+        },
+        &report,
+    )?;
+    Ok(EXIT_OK)
+}
+
+fn engine_preferences(
+    parsed: &Arguments,
+    root: &std::path::Path,
+) -> Result<launcher_core::preferences::Preferences, String> {
+    // 偏好跟随启动器安装位置。
     let install_base = std::env::current_exe()
         .ok()
         .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
-        .unwrap_or_else(|| root.clone());
+        .unwrap_or_else(|| root.to_path_buf());
     let preferences_file = parsed
         .preferences
         .clone()
         .or_else(|| launcher_core::prefs::preferences_path(&install_base).ok());
-    let preferences = load_preferences(preferences_file.as_deref())
-        .map_err(|error| Failure::Usage(format!("读不到偏好：{error}")))?;
-    let profile = preferences
-        .find(&game)
-        .cloned()
-        .ok_or_else(|| Failure::Usage(format!("偏好里没有这个游戏：{game}")))?;
-
-    let summary = engine::stop(&root, &profile, std::time::Duration::from_secs(8))
-        .map_err(|error| Failure::Usage(format!("结束并恢复失败：{error}")))?;
-    write_report(parsed.report.as_deref(), &summary.to_json());
-    Ok(EXIT_OK)
+    load_preferences(preferences_file.as_deref())
 }
 
 /// 读偏好：文件不存在算空，读到了但解析失败要**报出来**。
@@ -432,10 +532,13 @@ fn engine_run(parsed: &Arguments) -> Result<u8, Failure> {
     let guard = match launcher_win::acquire_single_session(std::time::Duration::ZERO) {
         Ok(Some(guard)) => guard,
         Ok(None) => {
-            write_report(
-                parsed.report.as_deref(),
+            write_engine_result(
+                parsed,
+                handoff::Outcome::SessionBusy {
+                    message: "另一个游戏会话正在运行。".to_owned(),
+                },
                 "{\n  \"code\": \"session-busy\",\n  \"message\": \"另一个游戏会话正在运行\"\n}\n",
-            );
+            )?;
             return Ok(EXIT_SESSION_BUSY);
         }
         Err(error) => return Err(Failure::Usage(format!("单会话互斥不可用：{error}"))),
@@ -448,7 +551,7 @@ fn engine_run(parsed: &Arguments) -> Result<u8, Failure> {
             .unwrap_or_default()
     });
 
-    // 状态先发布：界面/父进程能立刻看到"引擎已接管"或"复用官方启动器"。
+    // 共享状态供重新打开窗口时查找会话。启动接管使用独立的请求报告。
     if let Some(path) = parsed
         .report
         .as_ref()
@@ -472,6 +575,8 @@ fn engine_run(parsed: &Arguments) -> Result<u8, Failure> {
             .unwrap_or(false);
         let message = if launcher_running {
             "检测到官方启动器已在运行，复用"
+        } else if parsed.ui_request_id.is_some() {
+            "正在准备游戏部署"
         } else {
             "引擎已接管"
         };
@@ -513,15 +618,27 @@ fn engine_run(parsed: &Arguments) -> Result<u8, Failure> {
         dry_run: parsed.dry_run,
         skip_launch: parsed.skip_launch,
     };
-    let summary = engine::execute(&plan, &root, &options)
-        .map_err(|error| Failure::Usage(format!("执行失败：{error}")))?;
-    write_report(parsed.report.as_deref(), &summary.to_json());
+    let summary = engine::execute(&plan, &root, &options, || {
+        if let (Some(request), Some(report)) = (parsed.ui_request(), parsed.report.as_deref()) {
+            if let Err(error) = handoff::publish(&request, report, handoff::Outcome::Accepted) {
+                eprintln!("无法写入接管确认：{error}");
+            }
+        }
+    })
+    .map_err(|error| Failure::Usage(format!("执行失败：{error}")))?;
+    write_engine_result(
+        parsed,
+        handoff::Outcome::Completed {
+            message: "会话已结束，部署已恢复。".to_owned(),
+        },
+        &summary.to_json(),
+    )?;
     drop(guard);
     Ok(EXIT_OK)
 }
 
 /// 图形入口（M4）：单实例 + 主窗口；`--ui-selftest <ms> <report>` 用于验收。
-fn run_gui(arguments: &[String]) -> Result<u8, Failure> {
+fn run_gui(arguments: &[String], host_pid: Option<u32>) -> Result<u8, Failure> {
     let mut self_test = ui::SelfTest::default();
     let mut preview: Option<Preview> = None;
     let mut index = 0;
@@ -554,8 +671,13 @@ fn run_gui(arguments: &[String]) -> Result<u8, Failure> {
         launcher_win::acquire_named_session("Local\\DlssgLauncherUi", std::time::Duration::ZERO)
             .map_err(|error| Failure::Usage(format!("界面单实例不可用：{error}")))?;
     let Some(_single) = single else {
+        // 已经有界面在跑：常规做法是把它的窗口叫到最前面，然后本进程安静退出。
+        // 托盘打开新窗口前已有界面时，激活旧界面即可。
+        launcher_win::activate::request_activation(ui::WINDOW_TITLE);
         return Ok(EXIT_OK);
     };
+    // 界面拿到锁之后再建激活事件：后来者能可靠找到它。
+    let activation = launcher_win::activate::ActivationEvent::create().ok();
 
     let root = std::env::current_exe()
         .ok()
@@ -579,17 +701,26 @@ fn run_gui(arguments: &[String]) -> Result<u8, Failure> {
             // 每一行的状态只看本行事实：本行的游戏进程在跑就是"运行中"，
             // 别的游戏在跑不能写进这一行（真机反馈过这个 bug）。
             view.session_taken = launcher_win::session_active();
+            use launcher_core::ops::ProcessProbe;
+            let processes = launcher_win::WinProcessProbe.list().unwrap_or_default();
             for game in &preferences.games {
-                let pending = launcher_core::journal_store::load_for_game(&root, &game.id)
+                let pending = launcher_core::journal_store::load_for_game(&run_root, &game.id)
                     .ok()
-                    .flatten()
-                    .is_some();
-                let running = engine::is_game_running(game);
+                    .flatten();
+                let running = engine::is_game_running(
+                    Some(game),
+                    pending.as_ref().map(|(_, journal)| journal),
+                    &processes,
+                );
                 view.upsert(view_model::GameEntry {
                     id: game.id.clone(),
                     name: game.name.clone(),
                     directory: game.directory.clone(),
-                    status: view_model::derive_status(game.directory.is_dir(), pending, running),
+                    status: view_model::derive_status(
+                        game.directory.is_dir(),
+                        pending.is_some(),
+                        running,
+                    ),
                     engine_host: game.engine_host.clone(),
                     running,
                 });
@@ -613,20 +744,21 @@ fn run_gui(arguments: &[String]) -> Result<u8, Failure> {
 
     let mut app = ui::LauncherApp::new(view, (self_test.hold_ms > 0).then_some(self_test))
         .with_preferences(launcher_core::prefs::preferences_path(&root).ok())
-        .with_root(run_root.clone());
+        .with_root(run_root.clone())
+        .with_activation(activation)
+        .with_tray_host(host_pid);
     if let Some(preview) = preview {
         app = app.with_preview(preview);
     }
     let result = eframe::run_native(
-        "DLSSG 启动器",
-        ui::native_options("DLSSG 启动器"),
+        ui::WINDOW_TITLE,
+        ui::native_options(ui::WINDOW_TITLE),
         Box::new(move |cc| {
-            if let Some(bytes) = ui::font_bytes() {
+            if let Some(font) = ui::font_data() {
                 let mut fonts = egui::FontDefinitions::default();
-                fonts.font_data.insert(
-                    "msyh".to_owned(),
-                    std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-                );
+                fonts
+                    .font_data
+                    .insert("msyh".to_owned(), std::sync::Arc::new(font));
                 for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
                     fonts
                         .families
@@ -659,11 +791,43 @@ fn error_report(message: &str) -> String {
     text
 }
 
-/// 失败路径也要能落盘：从命令行里再找一次 `--report`。
-fn report_path_from_env() -> Option<PathBuf> {
+fn write_engine_result(
+    parsed: &Arguments,
+    outcome: handoff::Outcome,
+    legacy: &str,
+) -> Result<(), Failure> {
+    if let (Some(request), Some(path)) = (parsed.ui_request(), parsed.report.as_deref()) {
+        return handoff::publish(&request, path, outcome)
+            .map_err(|error| Failure::Usage(format!("写入本次交接结果失败：{error}")));
+    }
+    write_report(parsed.report.as_deref(), legacy);
+    Ok(())
+}
+
+/// 失败路径也要落盘。保留普通 CLI 结果格式，并给 UI 请求绑定身份。
+fn report_failure(message: &str) {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let index = arguments.iter().position(|value| value == "--report")?;
-    arguments.get(index + 1).map(PathBuf::from)
+    let Some(path) = arguments
+        .windows(2)
+        .find(|pair| pair[0] == "--report")
+        .map(|pair| PathBuf::from(&pair[1]))
+    else {
+        return;
+    };
+    if let Some((request, path)) = parse(&arguments)
+        .ok()
+        .and_then(|parsed| Some((parsed.ui_request()?, parsed.report?)))
+    {
+        let _ = handoff::publish(
+            &request,
+            &path,
+            handoff::Outcome::Failed {
+                message: message.to_owned(),
+            },
+        );
+    } else {
+        write_report(Some(&path), &error_report(message));
+    }
 }
 
 fn write_report(path: Option<&std::path::Path>, text: &str) {
