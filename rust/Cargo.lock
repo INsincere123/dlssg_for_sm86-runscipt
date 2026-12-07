@@ -1799,6 +1799,7 @@ dependencies = [
  "embed-resource",
  "launcher-core",
  "launcher-win",
+ "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",

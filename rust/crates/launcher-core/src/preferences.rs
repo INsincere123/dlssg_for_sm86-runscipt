@@ -147,6 +147,9 @@ pub struct Preferences {
     /// 自动启动确认后将主窗口收进托盘。
     #[serde(default = "default_true")]
     pub auto_hide: bool,
+    /// 主窗口普通状态的屏幕坐标（物理像素）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_position: Option<[i32; 2]>,
     /// 显卡名称切换的本机记忆；没有就是"还没成功切换过"。
     #[serde(default)]
     pub gpu: Option<GpuPreference>,
@@ -163,6 +166,7 @@ impl Default for Preferences {
             launcher_root: None,
             games: Vec::new(),
             auto_hide: true,
+            window_position: None,
             gpu: None,
         }
     }
@@ -260,6 +264,7 @@ mod tests {
         let path = scratch("round-trip");
         let mut preferences = Preferences::default();
         preferences.auto_hide = false;
+        preferences.window_position = Some([-800, 120]);
         preferences.upsert(GameProfile::new(
             "steam-2358720",
             "黑神话：悟空",

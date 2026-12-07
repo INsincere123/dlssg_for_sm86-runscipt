@@ -122,6 +122,8 @@ pub struct LauncherApp {
     /// 偏好文件路径，保存时用。
     preferences_path: Option<std::path::PathBuf>,
     auto_hide: bool,
+    restore_window_position: Option<[i32; 2]>,
+    window_position: Option<[i32; 2]>,
     /// 单实例"再来一次"的激活事件：收到信号就把窗口叫到最前。
     activation: Option<launcher_win::activate::ActivationEvent>,
     /// 激活等待线程是否已经起来（需要 `egui::Context`，第一帧才有）。
@@ -180,6 +182,7 @@ impl LauncherApp {
         self.preferences_path = path;
         if let Ok(preferences) = self.preferences() {
             self.auto_hide = preferences.auto_hide;
+            self.restore_window_position = preferences.window_position;
         }
         self
     }
@@ -239,6 +242,8 @@ impl LauncherApp {
             settings: None,
             preferences_path: None,
             auto_hide: Preferences::default().auto_hide,
+            restore_window_position: None,
+            window_position: None,
             activation: None,
             activation_started: false,
             activate_pending: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -2885,6 +2890,65 @@ impl LauncherApp {
         None
     }
 
+    fn track_window_position(&mut self, frame: &eframe::Frame) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::Foundation::{POINT, RECT};
+        use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowRect, IsIconic, IsZoomed, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+            SetWindowPos,
+        };
+
+        let Ok(handle) = frame.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+            return;
+        };
+        let hwnd = handle.hwnd.get() as _;
+        if let Some([x, y]) = self.restore_window_position.take() {
+            // 核对标题栏仍位于某块显示器上。显示器移除后使用系统默认位置。
+            let title = POINT {
+                x: x.saturating_add(32),
+                y: y.saturating_add(16),
+            };
+            if !unsafe { MonitorFromPoint(title, MONITOR_DEFAULTTONULL) }.is_null() {
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        x,
+                        y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+        let mut rect = RECT::default();
+        if unsafe {
+            IsIconic(hwnd) == 0 && IsZoomed(hwnd) == 0 && GetWindowRect(hwnd, &mut rect) != 0
+        } {
+            self.window_position = Some([rect.left, rect.top]);
+        }
+    }
+
+    fn save_window_position(&self) {
+        let Some(position) = self.window_position else {
+            return;
+        };
+        let Ok(mut preferences) = self.preferences() else {
+            return;
+        };
+        if preferences.window_position != Some(position)
+            && let Ok(path) = self.preference_path()
+        {
+            preferences.window_position = Some(position);
+            let _ = launcher_core::preferences::save(path, &preferences);
+        }
+    }
+
     fn exit_to_tray(&mut self, host: u32, quit: bool) {
         let mut output = std::io::stdout().lock();
         let write = |action, output: &mut _| {
@@ -2911,14 +2975,18 @@ impl LauncherApp {
         };
         match result {
             // 退出图形进程即释放其窗口、OpenGL 上下文与字体缓存。
-            Ok(()) => std::process::exit(0),
+            Ok(()) => {
+                self.save_window_position();
+                std::process::exit(0);
+            }
             Err(error) => self.view.notice = format!("无法切换到托盘：{error}"),
         }
     }
 }
 
 impl eframe::App for LauncherApp {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.track_window_position(frame);
         self.start_activation_waiter(ctx);
         if self
             .activate_pending
@@ -2979,6 +3047,8 @@ impl eframe::App for LauncherApp {
                 // 写入失败时仍保留界面和原进程句柄。
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.exit_to_tray(host, quit);
+            } else if close {
+                self.save_window_position();
             }
         } else if let Some(host) = self.tray_host
             && self.auto_hide
