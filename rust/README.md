@@ -1,0 +1,158 @@
+# rust/ — Rust 单 EXE 启动器（v0.1，M1–M10 已完成）
+
+界面 + 引擎都在一个 `DlssgLauncher.exe` 里：不带参数是单窗口界面，带 `--engine` 是引擎。
+计划与任务清单见 [plan/plan.md](plan/plan.md)（源：`plan/plan.json`）。版本号取自
+`crates/launcher/Cargo.toml`，`DlssgLauncher.exe --version --report out.json` 可查。
+
+> 磁盘：`target/` 与 `spike/target/` 都不入库。跑过 `check.ps1` 之后
+> `target/debug` 会长到几个 G（本次约 4.4 G），`cargo clean` 或直接删目录都能再长回来；
+> `target/release` 只有约 660 MB，里面是发布用的 exe。
+
+| 路径 | 内容 |
+|---|---|
+| `docs/PARITY.md` | 行为等价契约：14 条兼容契约 + 8 条新增规则 + 8 条有意偏离 |
+| `docs/parity-functions.md` | 193 个 PS 函数的逐行映射（`tools/gen-parity-inventory.ps1` 生成，**不入库**） |
+| `docs/M0-REPORT.md` | M0 门禁报告：样本状态、spike 实测、未达标项与选项 |
+| `docs/PARITY-REPORT.md` | 等价报告：逐条契约的验证方式与剩余未知 |
+| `docs/M4-REPORT.md` | 界面验收：内存/首帧/DPI 实测与测量方法 |
+| `docs/M6-DIFF.md` | PS ↔ Rust 差分报告：21 项差异 0，及不可比项清单 |
+| `docs/m4-ui-150.png` | 150% 缩放下的窗口截图 |
+| `docs/phase1-progress.md` | Phase 1 进度与关卡 A–E 结论 |
+| `plan/plan.json` | **机器可读计划**：任务、依赖、验收、规则、关卡（事实来源） |
+| `plan/plan.md` | 计划的只读视图（`tools/gen-plan.ps1` 生成，**不入库**） |
+| `fixtures/` | 51 个黄金样本 + 再生脚本说明（`-text` 保护，勿手改） |
+| `tools/gen-fixtures.ps1` | 调用现有 PS 实现生成样本（只在 `%TEMP%` 写入） |
+| `tools/gen-parity-inventory.ps1` | 重新生成函数级清单 |
+| `tools/measure-spike.ps1` | spike 实测（冷启动 / 内存 / 无控制台 / DPI / 中文） |
+| `tools/check.ps1` | 一键检查：fmt + clippy + test（`-IncludeIgnored` 跑真实链接用例） |
+| `tools/gen-plan.ps1` | 由 `plan/plan.json` 生成 `plan/plan.md` |
+| `tools/diff-parity.ps1` | 差分核对：PS 现算 vs 入库样本（诊断 INI 12 份 + 识别 9 条） |
+| `tools/measure-ui.ps1` | 界面验收：3 次启动采样内存/首帧并截图 |
+| `tools/shot-ui.ps1` | 开发期截图：按标题抓窗口（Per-Monitor V2 DPI、整屏裁切、可悬停触发提示） |
+| `spike/` | egui + glow 的最小工程，只用于测指标，不进产品 |
+
+## 运行根布局
+
+正式包**只有一个 exe 在根目录**，DLL 与 INI 放进 `bin\`：
+
+```
+DlssgLauncher.exe
+bin\dlssg_sm86.ini
+bin\version.dll
+bin\alternatives\{winmm,dbghelp,dinput8,dxgi,d3d12}.dll
+bin\dlssg_sm86\{runtime,backend,kernels,xefg}\*.dll
+bin\dlssg_sm86\sr\{sr_kernels,nvngx_dlss}.dll   ← 轻量版没有这一对
+配置\虚幻通用分类\UE{4,5}\{01..05}\Engine.ini
+配置\鸣潮\Engine.ini   配置\异环\Engine.ini
+```
+
+`bin\` 存在就把负载根切到它，不存在就用启动器根（旧布局照旧可用）。
+`配置\`、`logs\`、`.state\` 始终跟着启动器根。恢复原状时按部署记录里的代理链接
+反推负载根，所以换过布局也能正确收尾。
+
+## 打包（全量 / 轻量）
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\pack.ps1 -Mode full  -Force -Compress max
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\pack.ps1 -Mode light -Force -Compress max
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\pack.ps1 -Mode sr    -Force -Compress max -ArchiveOnly
+```
+
+同一个 exe，两个包；差别只有 `bin\dlssg_sm86\sr`（`sr_kernels.dll` + `nvngx_dlss.dll`，共 172 MB）。
+
+压缩方式三档（`-Compress`）：
+
+| 档 | 做法 | 校验 |
+|---|---|---|
+| `none`（默认） | 只出目录 | — |
+| `zip` | Deflate（Optimal），等价旧参数 `-Zip` | 逐条目大小 + SHA256 与清单比对 |
+| `max`（极限） | **7z / LZMA2 等级 9**，走 `C:\Bandizip\bz.exe`（与旧脚本 `Export-PortableLauncher.ps1 -b` 同一套）；没有 Bandizip 时退 7z.exe → tar+xz → zip | `bz t` CRC 校验，先写 `.partial` 再改名 |
+
+三份产物（`-Mode full|light|sr`），两种压缩都出过：
+
+| 包 | 解压后 | zip | max（7z） |
+|---|---|---|---|
+| `DlssgLauncher-v0.1-full`（全量） | 219.1 MB / 27 文件 | 87.7 MB | **57.5 MB**（26%） |
+| `DlssgLauncher-v0.1-light`（轻量） | 46.7 MB / 25 文件 | 24.4 MB | **18.8 MB**（40%） |
+| `DlssgLauncher-v0.1-sr-patch`（超分补丁） | 172.4 MB / 3 文件 | 63.2 MB | **38.2 MB**（22%） |
+
+**轻量 + 补丁 = 全量**：逐个文件比过 SHA256 完全一致；功能上也验过——合并后开
+`SuperResolution.Mode=M-Int8` 跑 `--engine run --dry-run` 得 `preflight:ok, resources:5`，
+没打补丁的轻量包同样条件会被预检拒绝（"缺超分内核"）。
+
+体积上拆分基本不亏：`18.8 + 38.2 = 57.0 MB` 与全量的 57.5 MB 几乎相同，
+但不需要超分的人只要下 18.8 MB。补丁的用法写在该包的 `README-超分补丁.txt` 里
+（把 `bin\` 覆盖到启动器根目录即可）。
+
+`-ArchiveOnly` 可在压缩成功后删掉解压目录，只留压缩包。
+
+所有 7z 都做过解压后逐文件 SHA256 复核。
+
+输出到 `rust\dist\`（已 gitignore），每个包里有 `package-manifest.json`（版本、模式、每文件 sha256）
+和给用户看的 `README.txt`。`-Mode full` 要求 `dlssg_sm86\sr` 在库里存在（这两个文件不在 Git 里，
+是本地文件）；`-Mode light` 会显式跳过并打印提示。
+
+说明：`配置\鸣潮\Engine.ini` 只有在档案的 `config_source` 指向它（或游戏名/id 与目录同名）时才会被用上；
+手动添加的游戏可以在「画质」里用 `05-自定义` 指到包内这份文件。
+
+## 界面
+
+主窗口一行一个游戏：`[启动] 名称 [帧生成] [画质] 状态 引擎 … [恢复原状] [移除]`，
+底栏是 `[扫描游戏] 添加游戏 日志 关于`。
+
+- **扫描游戏**：只扫 Steam / GOG / Epic 的平台记录与注册表（不翻全盘）。有证据的
+  （UE 打包本体或同目录自带 DLSS-G 组件、或鸣潮/异环的内置模板）直接加进列表，
+  其余进「扫描结果」等确认；每行一个「选择渲染程序」入口。
+- **帧生成**：12 个组件键（常用 5 + 高级 7）+ 自定义 INI + 代理文件（6 选一，
+  异环建议 `winmm.dll`，有遗留部署时代理整块灰掉）。
+- **画质**：引擎版本（可重新识别 / 手动校准）+ 4 档画质 + `05-自定义`；
+  只在画质视图保存时才改配置源，配置源不存在会直接拒绝保存。
+- 启动/恢复都交给提权后的引擎子进程；恢复**不显示进度**，结束后弹结果卡片。
+
+## 调试与验收入口
+
+```powershell
+# 引擎：只检查 / 真跑 / 恢复
+DlssgLauncher.exe --engine check --report out.json
+DlssgLauncher.exe --engine run --game <id> --root <运行根> --report out.json
+DlssgLauncher.exe --engine restore --game <id> --root <运行根> --report out.json
+
+# 界面自检（开窗 hold 毫秒后自动关闭，写报告）
+DlssgLauncher.exe --ui-selftest 2200 out.json
+
+# 界面预览（不连引擎，只摆出某个界面，配合 tools/shot-ui.ps1 截图）
+DlssgLauncher.exe --ui-preview restore-ok|restore-fail|framegen|quality|scan
+```
+
+真机探针（`--ignored`，默认不跑）：
+
+```powershell
+cd rust
+# 引擎识别：需要 DLSSG_UE_PROBE=<游戏目录>、DLSSG_UE_PROBE_EXE=<渲染 EXE>
+cargo test -p launcher-core --lib unreal -- --ignored --nocapture probe_real_game
+# 平台扫描：读本机 Steam/GOG/Epic 记录与注册表，打印可添加/待确认清单
+cargo test -p launcher --bin DlssgLauncher scan -- --ignored --nocapture probe_real_scan
+```
+
+## 与现有实现的关系
+
+- 现有 PowerShell 实现（`启动脚本/`）**未改动**，仍是当前可用的唯一实现。
+- 本目录所有脚本都只读现有源码；写操作只发生在 `rust/` 内与 `%TEMP%`。
+- 计划与任务清单见 [plan/plan.md](plan/plan.md)（源：`plan/plan.json`）。
+
+## 常用命令
+
+```powershell
+# 重新生成样本（管理员身份可补真实软链接样本）
+powershell -NoProfile -ExecutionPolicy Bypass -File rust\tools\gen-fixtures.ps1
+
+# 刷新函数级清单
+powershell -NoProfile -ExecutionPolicy Bypass -File rust\tools\gen-parity-inventory.ps1
+
+# 一键检查（fmt + clippy + test）
+powershell -NoProfile -ExecutionPolicy Bypass -File rust\tools\check.ps1
+
+# 实测 spike
+cd rust\spike; cargo build --release
+powershell -NoProfile -ExecutionPolicy Bypass -File rust\tools\measure-spike.ps1 -HoldMs 4000
+```
