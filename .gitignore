@@ -47,3 +47,33 @@ Desktop.ini
 
 # 0.4.3 RR payload fetched from the pinned official release.
 /dlssg_sm86/rr/
+
+# External upstream DLL payloads, including archived releases.
+/alternatives/d3d12.dll
+/alternatives/dbghelp.dll
+/alternatives/dinput8.dll
+/alternatives/dxgi.dll
+/alternatives/winmm.dll
+/archive/0.1.0/version.dll
+/archive/0.2.4/altnative/dinput8.dll
+/archive/0.2.4/altnative/dxgi.dll
+/archive/0.2.4/altnative/winhttp.dll
+/archive/0.2.4/altnative/winmm.dll
+/archive/0.2.4/version.dll
+/archive/0.3.5/310.1/alternatives/d3d12.dll
+/archive/0.3.5/310.1/alternatives/dbghelp.dll
+/archive/0.3.5/310.1/alternatives/dinput8.dll
+/archive/0.3.5/310.1/alternatives/dxgi.dll
+/archive/0.3.5/310.1/alternatives/winmm.dll
+/archive/0.3.5/310.1/version.dll
+/archive/0.3.5/alternatives/d3d12.dll
+/archive/0.3.5/alternatives/dbghelp.dll
+/archive/0.3.5/alternatives/dinput8.dll
+/archive/0.3.5/alternatives/dxgi.dll
+/archive/0.3.5/alternatives/winmm.dll
+/archive/0.3.5/version.dll
+/dlssg_sm86/backend/sm86_backend.dll
+/dlssg_sm86/kernels/fg_kernels.dll
+/dlssg_sm86/runtime/nvngx_dlssg.dll
+/dlssg_sm86/xefg/xefg_kernels.dll
+/version.dll

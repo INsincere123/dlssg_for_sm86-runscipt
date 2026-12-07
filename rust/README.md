@@ -81,7 +81,7 @@ Auto-PERF/Auto-INT8 默认只在性能/超级性能画质档加速，其他档�
 修改配置需要退出并重启游戏；设置了 ToggleOfficialKey 后，可在游戏中热切官方 FP16 做 SR/RR 对比。
 性能档可能改变画质，实际效果需要逐游戏检查。历史组件配置全文仍原样输出，预检按全文计算 SR/RR 资源需求。
 
-SR/RR DLL 继续外置；首次 clone 或升级后，在仓库根目录运行：
+全部上游 DLL（代理、后端、内核、运行库、SR/RR）统一外置；首次 clone 或升级后，在仓库根目录运行：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File rust/tools/Get-043Resources.ps1
@@ -89,8 +89,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File rust/tools/Get-043Resources.
 powershell -NoProfile -ExecutionPolicy Bypass -File rust/tools/Get-043Resources.ps1 -ArchivePath C:\下载\dlssg-release-0.4.3-x64.zip
 ```
 
-固定版本、官方下载地址、压缩包及四个 DLL 的哈希记录在 `resources/0.4.3.json`。
-工具先核对固定 SHA256 和包内清单，在临时目录验证全部资源后才替换仓库内的 SR/RR；
+固定版本、官方下载地址、压缩包及全部 DLL 的哈希记录在 `resources/0.4.3.json`。
+工具先核对固定 SHA256 和包内清单，在临时目录验证全部资源后才替换仓库内的对应 DLL；
 旧文件及哈希保存在 `.git/upgrade-backups/0.4.3-<GUID>`，替换失败会回滚。
 不改游戏目录，不更新上游 Git；旧 `.git/upgrade-backups/0.4.2-final` 备份保留。
 

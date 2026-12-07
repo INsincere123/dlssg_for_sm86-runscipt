@@ -61,11 +61,14 @@ try {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot ('../crates/launcher-core/src/resources/' + $name)) -Destination $target
     }
     foreach ($row in $rows) { Put (Join-Path $fixture $row.path) 'new' }
-    $lock = [pscustomobject]@{ version = '0.4.3'; url = 'http://127.0.0.1:9/unavailable.zip'; sha256 = ('0' * 64); files = $rows }
+    $proxy = Join-Path $fixture 'version.dll'
+    Put $proxy 'base'
+    $packageRows = $rows + [pscustomobject]@{ path = 'version.dll'; bytes = 4; sha256 = (Get-FileHash -LiteralPath $proxy).Hash }
+    $lock = [pscustomobject]@{ version = '0.4.3'; url = 'http://127.0.0.1:9/unavailable.zip'; sha256 = ('0' * 64); files = $packageRows }
     Put (Join-Path $fixture 'rust/resources/0.4.3.json') ($lock | ConvertTo-Json -Depth 5)
     Put (Join-Path $fixture 'rust/target/release/DlssgLauncher.exe') 'fake executable: version probing falls back to Cargo.toml'
     Put (Join-Path $fixture 'rust/crates/launcher/Cargo.toml') "version = `"0.3.1`""
-    foreach ($relative in 'dlssg_sm86.ini', 'version.dll', 'alternatives/winmm.dll', 'dlssg_sm86/runtime/nvngx_dlssg.dll', 'dlssg_sm86/backend/sm86_backend.dll', 'dlssg_sm86/kernels/fg_kernels.dll', 'dlssg_sm86/xefg/xefg_kernels.dll') { Put (Join-Path $fixture $relative) 'base' }
+    foreach ($relative in 'dlssg_sm86.ini', 'alternatives/winmm.dll', 'dlssg_sm86/runtime/nvngx_dlssg.dll', 'dlssg_sm86/backend/sm86_backend.dll', 'dlssg_sm86/kernels/fg_kernels.dll', 'dlssg_sm86/xefg/xefg_kernels.dll') { Put (Join-Path $fixture $relative) 'base' }
     foreach ($family in 'UE4', 'UE5') { foreach ($tier in '01', '02', '03', '04', '05') { Put (Join-Path $fixture "启动脚本/配置/虚幻通用分类/$family/$tier/Engine.ini") 'fixture' } }
     foreach ($game in '鸣潮', '异环') { Put (Join-Path $fixture "启动脚本/配置/$game/Engine.ini") 'fixture' }
     $out = Join-Path $sandbox 'packages'

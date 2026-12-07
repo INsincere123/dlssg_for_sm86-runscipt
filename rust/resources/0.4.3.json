@@ -5,6 +5,56 @@
   "sha256": "abc7ea3813d95558d6d46f5618145d35e413d897f61409e507e5ea951c009560",
   "files": [
     {
+      "path": "version.dll",
+      "bytes": 877296,
+      "sha256": "db33d7c17abbe52c0f67a6efccb22831221535368b93d7da174512d53c91d5b6"
+    },
+    {
+      "path": "alternatives/winmm.dll",
+      "bytes": 888560,
+      "sha256": "4280a3feef70d8bdfbbb4cccaaba4b9b9f281acfd406618842b633c84ed95734"
+    },
+    {
+      "path": "alternatives/dbghelp.dll",
+      "bytes": 895216,
+      "sha256": "3d5cdfa3ac304d11e3dd660fec7d79ea748ee5728de8a4be46378a2a4b966b88"
+    },
+    {
+      "path": "alternatives/dinput8.dll",
+      "bytes": 876784,
+      "sha256": "2665009c2c35e8dc54f90da2c593a47d0ecfe53ec5321d8c54ae6dd4a8f9a156"
+    },
+    {
+      "path": "alternatives/dxgi.dll",
+      "bytes": 877808,
+      "sha256": "48e80b6d12b1c0ab9f999e5cdf3c114dfe9307375c88cb12da89deacaa93c75b"
+    },
+    {
+      "path": "alternatives/d3d12.dll",
+      "bytes": 877808,
+      "sha256": "606c2a0ac30a5ae84c880b591148efea58d0215b23adeea84685b74a0b86e8c4"
+    },
+    {
+      "path": "dlssg_sm86/backend/sm86_backend.dll",
+      "bytes": 2777328,
+      "sha256": "bc2cb4a266c8248cf77c02eddb2da6f32a04b3f52f7c5d339403dad84a3da10f"
+    },
+    {
+      "path": "dlssg_sm86/kernels/fg_kernels.dll",
+      "bytes": 19995888,
+      "sha256": "d57cbe0edb456da92fe61220a881b176e2d88190c1e4723f846842205dfa3bbf"
+    },
+    {
+      "path": "dlssg_sm86/runtime/nvngx_dlssg.dll",
+      "bytes": 7506544,
+      "sha256": "cadee1aa6db3907babdc3285da2aebc4553d92b89c38ba3eae8abd8bba1bea72"
+    },
+    {
+      "path": "dlssg_sm86/xefg/xefg_kernels.dll",
+      "bytes": 24363248,
+      "sha256": "ffe687a1d9fb68ccecc6a57fe98ab48be317a81a01dd3d51af085c12b77a6b6d"
+    },
+    {
       "path": "dlssg_sm86/sr/nvngx_dlss.dll",
       "bytes": 74187376,
       "sha256": "858ccff96360c3098db9264cd6f13d04a027e09b6ce7ad5bbc297570e824b4f2"

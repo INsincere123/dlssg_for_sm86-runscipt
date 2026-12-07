@@ -1,7 +1,7 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-    获取固定的官方 0.4.3 SR/RR 资源，校验后备份并替换；不触碰游戏目录。
+    获取固定的官方 0.4.3 全部 DLL 资源，校验后备份并替换；不触碰游戏目录。
 .PARAMETER ArchivePath
     可选本地官方 ZIP。省略则下载 ZIP 与官方 SHA256；固定哈希与逐文件清单仍须匹配。
 #>
@@ -46,7 +46,7 @@ try {
     if (-not (Test-Path -LiteralPath $gitDir -PathType Container)) { throw '仅供仓库 checkout 使用，未找到 .git 目录' }
     $backup = Join-Path $gitDir ('upgrade-backups/0.4.3-' + [guid]::NewGuid().ToString('N'))
     Install-PayloadFiles $work $repo $lock.files $backup
-    Write-Output "0.4.3 SR/RR 资源已补齐并校验。旧文件备份：$backup"
+    Write-Output "0.4.3 全部 DLL 资源已补齐并校验。旧文件备份：$backup"
 }
 finally {
     $parent = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')

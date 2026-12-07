@@ -273,7 +273,9 @@ if ($Compress -ne 'none') {
     if ($requiresSr -and $Compress -eq 'max') {
         $verifyRoot = Join-Path $workRoot 'archive-check'
         [IO.Directory]::CreateDirectory($verifyRoot) | Out-Null
-        $archiveMembers = @($srRequired | ForEach-Object { "$name/bin/$_" })
+        # Extract every file checked by Assert-SrFiles, plus any SR/RR files outside the lock.
+        $requiredResources = @($resourceLock.files | ForEach-Object { $_.path }) + $srRequired
+        $archiveMembers = @($requiredResources | Sort-Object -Unique | ForEach-Object { "$name/bin/$_" })
     }
     $bandizip = 'C:\Bandizip\bz.exe'
     $sevenZip = @(

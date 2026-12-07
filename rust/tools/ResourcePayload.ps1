@@ -3,7 +3,7 @@
 Set-StrictMode -Version Latest
 function Assert-PayloadFiles([string]$Root, $Files) {
     foreach ($row in $Files) {
-        if ($row.path -notmatch '^dlssg_sm86/(sr|rr)/[a-z_]+\.dll$') { throw "非法资源路径：$($row.path)" }
+        if ($row.path -notmatch '^(version\.dll|alternatives/(winmm|dbghelp|dinput8|dxgi|d3d12)\.dll|dlssg_sm86/(runtime|backend|kernels|xefg|sr|rr)/[a-z0-9_]+\.dll)$') { throw "非法资源路径：$($row.path)" }
         $path = Join-Path $Root $row.path
         $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
         if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "资源不是普通文件：$path" }
