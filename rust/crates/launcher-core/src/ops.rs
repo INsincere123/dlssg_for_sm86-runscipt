@@ -35,12 +35,7 @@ pub struct LinkInfo {
     pub kind: LinkKind,
     /// 链接目标。相对链接保留原样，由调用方的路径归一化处理。
     pub target: PathBuf,
-    /// **目标**是否是目录（不是链接本身）。
-    ///
-    /// Windows 上要按目标判断：`symlink_metadata` 取到的是链接自身，
-    /// 对目录符号链接 `is_dir()` 永远是 `false`；删除目录符号链接必须用
-    /// `RemoveDirectory`（Rust 的 `remove_dir`），用 `DeleteFile` 会失败。
-    /// 这不是理论问题：M1 的真实链接用例第一次就踩在这里。
+    /// 链接声明的目标类型。即使目标已消失也必须区分文件链接和目录链接。
     pub target_is_dir: bool,
 }
 
@@ -52,6 +47,13 @@ pub struct LinkInfo {
 /// 2. **删除目录符号链接用 `RemoveDirectory`**，删除文件符号链接用 `DeleteFile`；
 ///    判断依据是 [`LinkInfo::target_is_dir`]，不是链接自身的属性。
 pub trait SymlinkOps {
+    /// 同卷移动普通文件，目标存在时必须失败。Windows 实现使用不替换目标的原子移动。
+    /// 测试平台用排他创建硬链接模拟，失败时保留原件。
+    fn rename_new(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::hard_link(from, to)?;
+        std::fs::remove_file(from)
+    }
+
     /// 创建符号链接。`target_is_dir` 对应 PS 里按目标类型选 `-ItemType` 的行为。
     fn create(&self, link: &Path, target: &Path, target_is_dir: bool) -> Result<()>;
 

@@ -271,6 +271,13 @@ fn parse(arguments: &[String]) -> Result<Arguments, Failure> {
             "正式交接请求不能使用模拟运行参数。".to_owned(),
         ));
     }
+    if parsed.dry_run
+        && (parsed.gpu.is_some() || !matches!(parsed.engine.as_deref(), Some("run" | "restore")))
+    {
+        return Err(Failure::Usage(
+            "--dry-run 仅支持 --engine run 或 --engine restore，已取消执行。".to_owned(),
+        ));
+    }
     Ok(parsed)
 }
 
@@ -357,7 +364,7 @@ fn run() -> Result<u8, Failure> {
             let message = engine::restore_existing(&root, &game, parsed.dry_run, profile)
                 .map_err(|error| Failure::Usage(format!("恢复失败：{error}")))?;
             let report = serde_json::json!({
-                "code": "restored",
+                "code": if parsed.dry_run { "restore-preview" } else { "restored" },
                 "game": game,
                 "message": message,
             });
@@ -813,4 +820,24 @@ fn write_report(path: Option<&std::path::Path>, text: &str) {
         let _ = std::fs::create_dir_all(parent);
     }
     let _ = std::fs::write(path, text);
+}
+
+#[cfg(test)]
+mod argument_tests {
+    #[test]
+    fn dry_run_only_admits_run_and_restore() {
+        let accepts = |args: &[&str]| {
+            super::parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()).is_ok()
+        };
+        for verb in ["run", "restore"] {
+            assert!(accepts(&["--engine", verb, "--dry-run"]));
+        }
+        for verb in ["stop", "check"] {
+            assert!(!accepts(&["--dry-run", "--engine", verb]));
+        }
+        for action in ["apply", "restore", "reset-state"] {
+            assert!(!accepts(&["--gpu", action, "--dry-run"]));
+            assert!(!accepts(&["--engine", "run", "--dry-run", "--gpu", action]));
+        }
+    }
 }

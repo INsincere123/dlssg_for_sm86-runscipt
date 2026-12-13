@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
-use crate::journal::{OperationKind, OperationState};
+use crate::journal::{Operation, OperationKind, OperationState};
 use crate::journal_store::DeploymentSession;
 use crate::ops::SymlinkOps;
 
@@ -65,42 +65,43 @@ pub fn deploy_diagnostic(
         )));
     }
     let text_hash = crate::path::text_hash_upper(&spec.text);
-    let index = session.start_operation(OperationKind::Diagnostic, path_text(&spec.temp_path)?)?;
-    session.set_operation_hash(index, text_hash.clone())?;
-    std::fs::write(&spec.temp_path, spec.text.as_bytes())
+    let index = session.start_intent(
+        Operation::new(
+            OperationKind::Diagnostic,
+            path_text(&spec.temp_path)?,
+            OperationState::Intent,
+        )
+        .with_hash(text_hash.clone()),
+    )?;
+    let mut file = session.create_temporary(index, &spec.temp_path)?;
+    std::io::Write::write_all(&mut file, spec.text.as_bytes())
         .map_err(|error| Error::io(&spec.temp_path, error))?;
     session.complete_operation(index)?;
 
     // 2) 链接：已指向同一临时文件就复用
     let link_path = spec.link_path();
-    if let Some(info) = ops.inspect(&link_path)? {
-        let matches = info.kind == crate::ops::LinkKind::SymbolicLink
-            && same_path(&info.target, &spec.temp_path)?;
-        if matches {
-            return Ok(DiagnosticOutcome {
-                temp_written: true,
-                link_created: false,
-                link_reused: true,
-                text_hash: Some(text_hash),
-            });
+    let reuse = check_diagnostic_link(ops, &link_path, &spec.temp_path)?;
+    if !reuse
+        || !session
+            .journal()
+            .operations_of(OperationKind::Link)
+            .iter()
+            .any(|op| Path::new(&op.path) == link_path && Path::new(&op.target) == spec.temp_path)
+    {
+        let target = path_text(&spec.temp_path)?;
+        let index = session.start_intent(
+            Operation::new(
+                OperationKind::Link,
+                path_text(&link_path)?,
+                OperationState::Intent,
+            )
+            .with_target(target),
+        )?;
+        if !reuse {
+            ops.create(&link_path, &spec.temp_path, false)?;
         }
-        return Err(Error::invalid(format!(
-            "dlssg_sm86.ini 位置已被占用且不是本次的链接：{}",
-            link_path.display()
-        )));
+        session.complete_operation(index)?;
     }
-    if std::fs::symlink_metadata(&link_path).is_ok() {
-        return Err(Error::invalid(format!(
-            "dlssg_sm86.ini 位置已有普通文件，拒绝覆盖：{}",
-            link_path.display()
-        )));
-    }
-
-    let target = path_text(&spec.temp_path)?;
-    let index = session.start_operation(OperationKind::Link, path_text(&link_path)?)?;
-    session.set_operation_target(index, target)?;
-    ops.create(&link_path, &spec.temp_path, false)?;
-    session.complete_operation(index)?;
 
     debug_assert!(matches!(
         session
@@ -112,10 +113,35 @@ pub fn deploy_diagnostic(
     ));
     Ok(DiagnosticOutcome {
         temp_written: true,
-        link_created: true,
-        link_reused: false,
+        link_created: !reuse,
+        link_reused: reuse,
         text_hash: Some(text_hash),
     })
+}
+
+/// 返回是否可复用。部署前和写入诊断副本后分别核验，普通文件始终保留。
+pub fn check_diagnostic_link(ops: &dyn SymlinkOps, path: &Path, target: &Path) -> Result<bool> {
+    if let Some(info) = ops.inspect(path)? {
+        if info.kind == crate::ops::LinkKind::SymbolicLink
+            && !info.target_is_dir
+            && info.target.is_absolute()
+            && same_path(&info.target, target)?
+        {
+            return Ok(true);
+        }
+        return Err(Error::invalid(format!(
+            "诊断链接目标不符，已保留：{}",
+            path.display()
+        )));
+    }
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(Error::io(path, e)),
+        Ok(_) => Err(Error::invalid(format!(
+            "dlssg_sm86.ini 位置已有普通文件或目录，拒绝覆盖：{}",
+            path.display()
+        ))),
+    }
 }
 
 fn path_text(path: &Path) -> Result<String> {

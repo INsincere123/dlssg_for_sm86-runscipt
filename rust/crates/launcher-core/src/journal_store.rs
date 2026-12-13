@@ -24,6 +24,16 @@ pub fn state_relative_path(game_id: &str) -> PathBuf {
     Path::new(".state").join(game_id).join("active.json")
 }
 
+pub(crate) fn is_reparse(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    metadata.is_symlink()
+}
+
 /// 父目录链上不允许出现重解析点（链接/junction）。
 pub fn assert_ordinary_parents(path: &Path) -> Result<()> {
     let absolute = if path.is_absolute() {
@@ -33,13 +43,16 @@ pub fn assert_ordinary_parents(path: &Path) -> Result<()> {
     };
     let mut current = absolute.parent().map(Path::to_path_buf);
     while let Some(directory) = current {
-        if let Ok(metadata) = std::fs::symlink_metadata(&directory) {
-            if metadata.file_type().is_symlink() {
+        match std::fs::symlink_metadata(&directory) {
+            Ok(metadata) if is_reparse(&metadata) || !metadata.is_dir() => {
                 return Err(Error::invalid(format!(
                     "Reparse-point parent refused: {}",
                     directory.display()
                 )));
             }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::io(&directory, e)),
         }
         let next = directory.parent().map(Path::to_path_buf);
         match next {
@@ -72,7 +85,7 @@ pub fn save_atomic(path: &Path, journal: &Journal) -> Result<()> {
 fn assert_ordinary_file(path: &Path) -> Result<()> {
     assert_ordinary_parents(path)?;
     match std::fs::symlink_metadata(path) {
-        Ok(metadata) if !metadata.is_file() || metadata.file_type().is_symlink() => {
+        Ok(metadata) if !metadata.is_file() || is_reparse(&metadata) => {
             Err(Error::invalid("Journal path is not an ordinary file."))
         }
         Ok(_) => Ok(()),
@@ -276,17 +289,21 @@ impl<'a> DeploymentSession<'a> {
         kind: OperationKind,
         path: impl Into<String>,
     ) -> Result<usize> {
+        self.start_intent(Operation::new(kind, path, OperationState::Intent))
+    }
+
+    /// 首次持久化即带齐 Target 和 Hash，避免中断后只留下半条操作。
+    pub(crate) fn start_intent(&mut self, operation: Operation) -> Result<usize> {
+        debug_assert_eq!(operation.state, OperationState::Intent);
         if self.journal.is_dlssg_only()
             && matches!(
-                kind,
+                operation.kind,
                 OperationKind::EngineLink | OperationKind::Backup | OperationKind::Runtime
             )
         {
             return Err(Error::invalid("仅 DLSSG 模式禁止画面配置操作。"));
         }
-        self.journal
-            .operations
-            .push(Operation::new(kind, path, OperationState::Intent));
+        self.journal.operations.push(operation);
         let index = self.journal.operations.len() - 1;
         self.persist()?;
         Ok(index)
@@ -300,6 +317,17 @@ impl<'a> DeploymentSession<'a> {
     pub fn set_operation_hash(&mut self, index: usize, hash: impl Into<String>) -> Result<()> {
         self.operation_mut(index)?.hash = hash.into();
         self.persist()
+    }
+
+    /// intent 已写入。若排他创建失败，回滚不得将原占用文件当成本次副本。
+    pub(crate) fn create_temporary(&mut self, index: usize, path: &Path) -> Result<std::fs::File> {
+        match std::fs::File::create_new(path) {
+            Ok(file) => Ok(file),
+            Err(e) => {
+                self.mark_restored(index)?;
+                Err(Error::io(path, e))
+            }
+        }
     }
 
     /// 操作完成。
@@ -382,6 +410,7 @@ pub fn resolve_state_root(root: &Path) -> PathBuf {
 ///
 /// 新根优先，旧根兜底。恢复按返回的路径更新原记录。
 pub fn load_for_game(root: &Path, game_id: &str) -> Result<Option<(PathBuf, Journal)>> {
+    crate::journal::validate_game_id(game_id)?;
     for state_root in state_roots(root) {
         let path = state_root.join(state_relative_path(game_id));
         if let Some(journal) = load(&path)? {

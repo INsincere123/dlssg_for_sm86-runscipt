@@ -77,6 +77,12 @@ impl Fixture {
                 .expect("样本");
         journal.session = "0123456789abcdef0123456789abcdef".to_owned();
         journal.game_id = "fixture".to_owned();
+        journal.render = self.render.display().to_string();
+        journal.engine.clear();
+        journal.runtime.clear();
+        journal.backup.clear();
+        journal.original_existed = false;
+        journal.original_hash = None;
         journal
     }
 }
@@ -560,4 +566,36 @@ fn rr_links_participate_in_journal_restore_and_missing_resources() {
             .is_empty()
     );
     session.finish().unwrap();
+}
+
+#[test]
+fn installation_rechecks_the_root_and_each_reused_link() {
+    for case in ["ordinary", "junction", "wrong", "file"] {
+        let fixture = setup(case);
+        let deployment = fixture.deployment("1");
+        let mutex = FakeMutexOps::new();
+        let mut session = DeploymentSession::open(
+            &mutex,
+            &fixture.root,
+            &fixture.render,
+            fixture.session_journal(),
+        )
+        .unwrap();
+        let ops = FakeSymlinkOps::new();
+        assert_deployment(&deployment, false, &ops).unwrap();
+        let slot = &deployment.resource_specs()[0];
+        let ops = match case {
+            "ordinary" => {
+                std::fs::create_dir_all(&slot.path).unwrap();
+                ops
+            }
+            "junction" => ops.with_junction(deployment.resource_root(), &fixture.project),
+            "wrong" => ops.with_link(&slot.path, fake_link(&fixture.root, true)),
+            "file" => ops.with_link(&slot.path, fake_link(&slot.target, false)),
+            _ => unreachable!(),
+        };
+        install_resources(&mut session, &ops, &deployment, false).unwrap_err();
+        assert!(session.journal().operations.is_empty(), "{case}");
+        assert!(ops.removed().is_empty());
+    }
 }

@@ -155,7 +155,7 @@ fn real_directory_link_is_removed_without_touching_its_target() {
         &ops,
         &RestoreOptions::default(),
         &|_| Ok(()),
-        &[],
+        &[(link.clone(), project_runtime.clone())],
     )
     .expect("恢复");
     assert!(outcome.is_complete(), "{:?}", outcome.conflicts);
@@ -180,8 +180,8 @@ fn replaced_real_link_is_archived_before_restoring_the_original() {
     let render = directory.join("render");
     std::fs::create_dir_all(&render).expect("渲染目录");
     let engine = render.join("Engine.ini");
-    let runtime = render.join("Engine.runtime.ini");
-    let backup = render.join("Engine.backup.ini");
+    let runtime = render.join("Engine.real-runtime.ini");
+    let backup = render.join("Engine.ini.before-real-link");
     let original = "original engine.ini\r\n";
     std::fs::write(&backup, original).expect("备份");
     std::fs::write(&runtime, "runtime copy").expect("runtime");

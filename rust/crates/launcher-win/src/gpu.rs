@@ -240,6 +240,11 @@ mod tests {
     #[test]
     fn write_refuses_non_nvidia_targets_before_touching_the_registry() {
         let error = write_device_desc(r"PCI\VEN_8086&DEV_46A6&SUBSYS_1", "x").expect_err("应拒绝");
-        assert!(error.to_string().contains("只允许修改 NVIDIA"), "{error}");
+        let expected = if crate::is_elevated() {
+            "只允许修改 NVIDIA"
+        } else {
+            "需要管理员权限"
+        };
+        assert!(error.to_string().contains(expected), "{error}");
     }
 }

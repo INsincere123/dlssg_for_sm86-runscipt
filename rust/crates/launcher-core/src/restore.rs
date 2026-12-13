@@ -16,6 +16,9 @@ use crate::journal::{Operation, OperationKind, OperationState, Phase, is_valid_s
 use crate::journal_store::DeploymentSession;
 use crate::ops::{LinkKind, SymlinkOps};
 
+mod validation;
+pub use validation::validate_recovery;
+
 /// 恢复开关，对应 PowerShell 的三个 switch。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RestoreOptions {
@@ -48,7 +51,7 @@ pub type ProcessGate<'a> = dyn Fn(bool) -> Result<()> + 'a;
 /// 恢复记录里的部署操作。调用方在持锁状态下完成残留检查后调用 `finish` 删除记录。
 ///
 /// `allowed_links` 用于校验旧记录里的 `Reused` 链接（PS 的 `Assert-DeploymentLinkSpec`）：
-/// 只有落在这些规格里的链接才会被纳入恢复。传空切片表示跳过 `Reused` 导入。
+/// 代理和资源链接必须命中规格，诊断链接必须匹配已校验的诊断副本。恢复包括 `Reused` 导入。
 pub fn restore(
     session: &mut DeploymentSession<'_>,
     ops: &dyn SymlinkOps,
@@ -56,14 +59,14 @@ pub fn restore(
     ensure_stopped: &ProcessGate<'_>,
     allowed_links: &[(PathBuf, PathBuf)],
 ) -> Result<RestoreOutcome> {
-    session.journal().validate()?;
+    validate_recovery(session.journal(), session.path(), allowed_links)?;
     let mut outcome = RestoreOutcome::default();
 
     if !options.preview {
         ensure_stopped(options.automatic)?;
         session.set_phase(Phase::Recovering)?;
         if !options.engine_only {
-            import_reused_links(session, allowed_links)?;
+            import_reused_links(session)?;
         }
     }
 
@@ -132,7 +135,7 @@ fn restore_one(
     let session_id = session.journal().session.clone();
     match operation.kind {
         OperationKind::EngineLink => restore_engine_link(session, ops, operation, &session_id),
-        OperationKind::Backup => restore_backup(operation),
+        OperationKind::Backup => restore_backup(ops, operation),
         OperationKind::Runtime => remove_temporary(operation, true),
         OperationKind::Diagnostic | OperationKind::Storage => remove_temporary(operation, false),
         OperationKind::Link => remove_link(ops, operation),
@@ -227,7 +230,7 @@ fn restore_engine_link(
         let metadata = std::fs::symlink_metadata(path).map_err(|error| Error::io(path, error))?;
         if operation.state == OperationState::Done
             && !metadata.is_dir()
-            && !metadata.file_type().is_symlink()
+            && !crate::journal_store::is_reparse(&metadata)
         {
             if !is_valid_session(session_id) {
                 return Err(Error::invalid("Invalid recovery session."));
@@ -244,9 +247,10 @@ fn restore_engine_link(
                     saved.display()
                 )));
             }
+            crate::journal_store::assert_ordinary_parents(&saved)?;
             std::fs::create_dir_all(&recovered_directory)
                 .map_err(|error| Error::io(&recovered_directory, error))?;
-            move_file(Path::new(&operation.path), &saved)?;
+            move_file(ops, path, &saved)?;
             return Ok(Action::Archived(saved));
         }
     }
@@ -258,6 +262,8 @@ fn restore_engine_link(
     match info {
         Some(link)
             if link.kind == LinkKind::SymbolicLink
+                && !link.target_is_dir
+                && link.target.is_absolute()
                 && same_path(&link.target, Path::new(&operation.target))? =>
         {
             ops.remove(path)?;
@@ -270,7 +276,7 @@ fn restore_engine_link(
     }
 }
 
-fn restore_backup(operation: &Operation) -> Result<Action> {
+fn restore_backup(ops: &dyn SymlinkOps, operation: &Operation) -> Result<Action> {
     let backup = Path::new(&operation.target);
     let original = Path::new(&operation.path);
     if exists(backup) {
@@ -294,7 +300,7 @@ fn restore_backup(operation: &Operation) -> Result<Action> {
                 )))
             };
         }
-        move_file(backup, original)?;
+        move_file(ops, backup, original)?;
         return Ok(Action::Restored);
     }
     if is_ordinary_file_with_hash(original, &operation.hash)? {
@@ -314,13 +320,13 @@ fn remove_temporary(operation: &Operation, allow_rewrite: bool) -> Result<Action
         return Ok(Action::AlreadyGone);
     }
     let metadata = std::fs::symlink_metadata(path).map_err(|error| Error::io(path, error))?;
-    if metadata.is_dir() || metadata.file_type().is_symlink() {
+    if metadata.is_dir() || crate::journal_store::is_reparse(&metadata) {
         return Err(Error::invalid(format!(
             "Temporary file replaced; preserved: {}",
             operation.path
         )));
     }
-    if !allow_rewrite && crate::path::file_hash_or_none(path)? != Some(operation.hash.clone()) {
+    if !allow_rewrite && !is_ordinary_file_with_hash(path, &operation.hash)? {
         return Err(Error::invalid(format!(
             "File hash changed; preserved: {}",
             operation.path
@@ -341,6 +347,7 @@ fn remove_link(ops: &dyn SymlinkOps, operation: &Operation) -> Result<Action> {
     match info {
         Some(link)
             if link.kind == LinkKind::SymbolicLink
+                && link.target.is_absolute()
                 && same_path(&link.target, Path::new(&operation.target))? =>
         {
             ops.remove(path)?;
@@ -359,7 +366,7 @@ fn remove_directory(operation: &Operation) -> Result<Action> {
         return Ok(Action::AlreadyGone);
     }
     let metadata = std::fs::symlink_metadata(path).map_err(|error| Error::io(path, error))?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+    if !metadata.is_dir() || crate::journal_store::is_reparse(&metadata) {
         return Err(Error::invalid(format!(
             "Resource directory changed; preserved: {}",
             operation.path
@@ -373,33 +380,20 @@ fn remove_directory(operation: &Operation) -> Result<Action> {
     Ok(Action::Restored)
 }
 
-fn import_reused_links(
-    session: &mut DeploymentSession<'_>,
-    allowed_links: &[(PathBuf, PathBuf)],
-) -> Result<()> {
-    if allowed_links.is_empty() {
-        return Ok(());
-    }
-    let reused = session.journal().reused.clone();
-    for link in reused {
-        let allowed = allowed_links.iter().any(|(path, target)| {
-            same_path(path, Path::new(&link.path)).unwrap_or(false)
-                && same_path(target, Path::new(&link.target)).unwrap_or(false)
-        });
-        if !allowed {
-            return Err(Error::invalid(format!(
-                "Unexpected reused link: {} -> {}",
-                link.path, link.target
-            )));
-        }
+// validate_recovery 已在首次写入之前核对全部 Reused 条目。
+fn import_reused_links(session: &mut DeploymentSession<'_>) -> Result<()> {
+    for link in session.journal().reused.clone() {
         let already = session.journal().operations.iter().any(|operation| {
-            operation.kind == OperationKind::Link && operation.path.eq_ignore_ascii_case(&link.path)
+            operation.kind == OperationKind::Link
+                && same_path(Path::new(&operation.path), Path::new(&link.path)).unwrap_or(false)
         });
         if already {
             continue;
         }
-        let index = session.start_operation(OperationKind::Link, link.path)?;
-        session.set_operation_target(index, link.target)?;
+        let index = session.start_intent(
+            Operation::new(OperationKind::Link, link.path, OperationState::Intent)
+                .with_target(link.target),
+        )?;
         session.complete_operation(index)?;
     }
     Ok(())
@@ -414,10 +408,11 @@ fn is_ordinary_file_with_hash(path: &Path, expected: &str) -> Result<bool> {
         Ok(metadata) => metadata,
         Err(_) => return Ok(false),
     };
-    if metadata.is_dir() || metadata.file_type().is_symlink() {
+    if metadata.is_dir() || crate::journal_store::is_reparse(&metadata) {
         return Ok(false);
     }
-    Ok(crate::path::file_hash_or_none(path)? == Some(expected.to_owned()))
+    Ok(crate::path::file_hash_or_none(path)?
+        .is_some_and(|hash| hash.eq_ignore_ascii_case(expected)))
 }
 
 fn normalized(path: &str) -> Result<String> {
@@ -432,11 +427,16 @@ fn same_path(left: &Path, right: &Path) -> Result<bool> {
 
 /// 跨盘移动：`rename` 在不同卷上会返回 ERROR_NOT_SAME_DEVICE(17)，
 /// 这里退化成"复制 + 删除源"，保证 `.state` 与游戏配置不在同一盘时也能恢复。
-fn move_file(from: &Path, to: &Path) -> Result<()> {
-    match std::fs::rename(from, to) {
+fn move_file(ops: &dyn SymlinkOps, from: &Path, to: &Path) -> Result<()> {
+    match ops.rename_new(from, to) {
         Ok(()) => Ok(()),
         Err(error) if error.raw_os_error() == Some(17) => {
-            std::fs::copy(from, to).map_err(|error| Error::io(from, error))?;
+            // 旧版跨卷备份和替换文件归档也不能覆盖已有文件。
+            let mut source = std::fs::File::open(from).map_err(|e| Error::io(from, e))?;
+            let mut target = std::fs::File::create_new(to).map_err(|e| Error::io(to, e))?;
+            std::io::copy(&mut source, &mut target).map_err(|e| Error::io(to, e))?;
+            target.sync_all().map_err(|e| Error::io(to, e))?;
+            drop(source);
             std::fs::remove_file(from).map_err(|error| Error::io(from, error))?;
             Ok(())
         }

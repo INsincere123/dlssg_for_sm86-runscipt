@@ -201,3 +201,21 @@ fn spawn_process_rejects_a_missing_executable() {
         "{error}"
     );
 }
+
+#[test]
+fn native_backup_move_never_replaces_a_file() {
+    let temp = scratch("exclusive-move");
+    let original = temp.root.join("Engine.ini");
+    let backup = temp.root.join("备份.bak");
+    let bytes = [255, 0, 1, 42];
+    std::fs::write(&original, bytes).unwrap();
+    std::fs::write(&backup, b"old").unwrap();
+    WinSymlinkOps.rename_new(&original, &backup).unwrap_err();
+    assert_eq!(std::fs::read(&original).unwrap(), bytes);
+    assert_eq!(std::fs::read(&backup).unwrap(), b"old");
+    std::fs::remove_file(&backup).unwrap();
+    WinSymlinkOps.rename_new(&original, &backup).unwrap();
+    assert!(!original.exists());
+    WinSymlinkOps.rename_new(&backup, &original).unwrap();
+    assert_eq!(std::fs::read(&original).unwrap(), bytes);
+}

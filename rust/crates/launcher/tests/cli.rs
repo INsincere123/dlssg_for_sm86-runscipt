@@ -63,6 +63,8 @@ fn engine_fixture(name: &str) -> (PathBuf, PathBuf) {
         "dlssg_sm86/xefg/xefg_kernels.dll",
         "dlssg_sm86/sr/sr_kernels.dll",
         "dlssg_sm86/sr/nvngx_dlss.dll",
+        "dlssg_sm86/rr/rr_kernels.dll",
+        "dlssg_sm86/rr/nvngx_dlssd.dll",
         "dlssg_sm86/version.dll",
     ] {
         write_file(&root, relative);
@@ -85,6 +87,61 @@ fn engine_fixture(name: &str) -> (PathBuf, PathBuf) {
     );
     std::fs::write(&preferences, text).expect("偏好");
     (root, preferences)
+}
+
+fn has_link_privilege(root: &std::path::Path) -> bool {
+    let probe = root.join("privilege-probe.dll");
+    match std::os::windows::fs::symlink_file(root.join("version.dll"), &probe) {
+        Ok(()) => {
+            std::fs::remove_file(probe).unwrap();
+            true
+        }
+        Err(e)
+            if e.raw_os_error() == Some(1314)
+                && std::env::var_os("DLSSG_REQUIRE_SYMLINK_TESTS").is_none() =>
+        {
+            eprintln!("当前环境无真实链接权限，无法验证成功部署。");
+            false
+        }
+        Err(e) => panic!("无法探测符号链接权限：{e}"),
+    }
+}
+
+// 普通终端仍执行真实引擎，独立探测确认缺权后才改验部署失败的回滚。
+fn verified_permission_rollback(
+    root: &std::path::Path,
+    report: &std::path::Path,
+    status: std::process::ExitStatus,
+) -> bool {
+    if status.success() || has_link_privilege(root) {
+        return false;
+    }
+    assert_eq!(status.code(), Some(2));
+    let text = std::fs::read_to_string(report).unwrap();
+    assert!(
+        text.contains("部署代理链接失败")
+            && text.contains("os error 1314")
+            && text.contains("部署已回滚，残留检查通过"),
+        "{text}"
+    );
+    assert_eq!(
+        std::fs::read(root.join("game/Project/Saved/Config/Windows/Engine.ini")).unwrap(),
+        b"original=\r\n"
+    );
+    for path in [
+        ".state/fixture/active.json",
+        "game/Project/Binaries/Win64/version.dll",
+        "game/Project/Binaries/Win64/dlssg_sm86.ini",
+        "game/Project/Binaries/Win64/dlssg_sm86",
+    ] {
+        assert_eq!(
+            std::fs::symlink_metadata(root.join(path))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+    true
 }
 
 fn process_fixture_journal(root: &std::path::Path, render: PathBuf, session: &str) -> PathBuf {
@@ -353,6 +410,10 @@ fn restore_requires_a_game_and_reports_missing_records() {
 
 #[test]
 fn run_without_a_known_game_is_a_usage_error() {
+    let _guard = SESSION_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    wait_for_free_session();
     let directory = scratch("no-game");
     let report = directory.join("r.json");
     let status = run(&[
@@ -482,6 +543,10 @@ fn deploy_and_restore_a_fake_game_without_launching() {
         "--report",
         report.to_str().expect("路径"),
     ]);
+    if verified_permission_rollback(&root, &report, status) {
+        std::fs::remove_dir_all(root).unwrap();
+        return;
+    }
     assert_eq!(
         status.code(),
         Some(0),
@@ -538,6 +603,10 @@ fn launch_wait_and_restore_a_fake_game() {
         "--report",
         report.to_str().expect("路径"),
     ]);
+    if verified_permission_rollback(&root, &report, status) {
+        std::fs::remove_dir_all(root).unwrap();
+        return;
+    }
     assert_eq!(
         status.code(),
         Some(0),
@@ -575,15 +644,9 @@ fn game_exit_can_keep_deployment_until_manual_restore() {
         .unwrap_or_else(|error| error.into_inner());
     wait_for_free_session();
     let (root, preferences) = engine_fixture("keep-deployment");
-    let probe_link = root.join("privilege-probe.dll");
-    match std::os::windows::fs::symlink_file(root.join("version.dll"), &probe_link) {
-        Ok(()) => std::fs::remove_file(&probe_link).unwrap(),
-        Err(error) if error.raw_os_error() == Some(1314) => {
-            eprintln!("跳过：当前环境不能创建 Windows 符号链接");
-            let _ = std::fs::remove_dir_all(&root);
-            return;
-        }
-        Err(error) => panic!("无法探测符号链接权限：{error}"),
+    if !has_link_privilege(&root) {
+        let _ = std::fs::remove_dir_all(&root);
+        return;
     }
     let render = root.join("game/Project/Binaries/Win64");
     std::fs::copy(binary(), render.join("Game-Win64-Shipping.exe")).unwrap();
@@ -662,15 +725,9 @@ fn failed_direct_launch_waits_until_user_cancels_and_restores() {
     let mut prefs = launcher_core::preferences::load(&preferences).unwrap();
     prefs.games[0].keep_deployment_on_exit = true;
     launcher_core::preferences::save(&preferences, &prefs).unwrap();
-    let probe_link = root.join("privilege-probe.dll");
-    match std::os::windows::fs::symlink_file(root.join("version.dll"), &probe_link) {
-        Ok(()) => std::fs::remove_file(&probe_link).unwrap(),
-        Err(error) if error.raw_os_error() == Some(1314) => {
-            eprintln!("跳过：当前环境不能创建 Windows 符号链接");
-            let _ = std::fs::remove_dir_all(&root);
-            return;
-        }
-        Err(error) => panic!("无法探测符号链接权限：{error}"),
+    if !has_link_privilege(&root) {
+        let _ = std::fs::remove_dir_all(&root);
+        return;
     }
     let report = root.join("run.json");
     let mut engine = Command::new(binary())
@@ -793,7 +850,9 @@ fn second_session_is_refused_while_the_first_holds_the_lock() {
     );
 
     let first_status = first.wait().expect("等第一个会话");
-    assert_eq!(first_status.code(), Some(0), "第一个会话应正常结束");
+    if !verified_permission_rollback(&root, &first_report, first_status) {
+        assert_eq!(first_status.code(), Some(0), "第一个会话应正常结束");
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -829,7 +888,7 @@ fn running_launcher_is_detected_and_reported() {
         "--report",
         hit.to_str().expect("路径"),
     ]);
-    assert_eq!(status.code(), Some(0));
+    assert!(status.success() || verified_permission_rollback(&root, &hit, status));
     let status_text = std::fs::read_to_string(root.join("status.json")).expect("状态");
     assert!(status_text.contains("复用"), "应说明复用：{status_text}");
 
@@ -849,7 +908,7 @@ fn running_launcher_is_detected_and_reported() {
         "--report",
         miss.to_str().expect("路径"),
     ]);
-    assert_eq!(status.code(), Some(0));
+    assert!(status.success() || verified_permission_rollback(&root, &miss, status));
     let status_text = std::fs::read_to_string(root.join("status.json")).expect("状态");
     assert!(!status_text.contains("复用"), "不该误报复用：{status_text}");
 
@@ -871,4 +930,136 @@ fn nte_settings_match_old_script() {
     let ini = settings.render("test-identity").expect("生成诊断 INI");
     assert!(!ini.trim().is_empty(), "诊断 INI 不应为空");
     assert!(ini.contains("DlssgLauncher"), "{ini}");
+}
+
+#[test]
+fn dry_run_stop_never_terminates_the_target_or_restores_files() {
+    let (root, preferences) = engine_fixture("dry-stop");
+    let render = root.join("game/Project/Binaries/Win64/Game-Win64-Shipping.exe");
+    std::fs::copy(binary(), &render).unwrap();
+    let mut child = Command::new(&render)
+        .args(["--engine", "check", "--sleep-ms", "8000"])
+        .spawn()
+        .unwrap();
+    let record = process_fixture_journal(&root, render, "1234567890abcdef1234567890abcdef");
+    let before = std::fs::read(&record).unwrap();
+    let report = root.join("response.json");
+    let status = Command::new(binary())
+        .args([
+            "--engine",
+            "stop",
+            "--dry-run",
+            "--game",
+            "fixture",
+            "--root",
+        ])
+        .arg(&root)
+        .arg("--preferences")
+        .arg(preferences)
+        .arg("--report")
+        .arg(&report)
+        .status()
+        .unwrap();
+    let alive = child.try_wait().unwrap().is_none();
+    if alive {
+        child.kill().unwrap();
+    }
+    child.wait().unwrap();
+    assert!(alive);
+    assert_eq!(status.code(), Some(2));
+    assert!(
+        std::fs::read_to_string(report)
+            .unwrap()
+            .contains("--dry-run")
+    );
+    assert_eq!(std::fs::read(record).unwrap(), before);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn resource_conflict_blocks_run_before_journal_or_proxy() {
+    let _guard = SESSION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    wait_for_free_session();
+    let (root, prefs) = engine_fixture("conflict");
+    let render = root.join("game/Project/Binaries/Win64");
+    let occupied = render.join("dlssg_sm86/runtime");
+    std::fs::create_dir_all(&occupied).unwrap();
+    let report = root.join("report.json");
+    let status = Command::new(binary())
+        .args([
+            "--engine",
+            "run",
+            "--skip-launch",
+            "--game",
+            "fixture",
+            "--root",
+        ])
+        .arg(&root)
+        .arg("--preferences")
+        .arg(prefs)
+        .arg("--report")
+        .arg(&report)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(2));
+    let message = std::fs::read_to_string(report).unwrap();
+    assert!(message.contains("Resource path conflict"), "{message}");
+    assert!(occupied.is_dir());
+    assert!(!root.join(".state/fixture/active.json").exists());
+    assert!(std::fs::symlink_metadata(render.join("version.dll")).is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn restore_preview_validates_the_plan_and_preserves_the_journal() {
+    use launcher_core::journal::{Operation, OperationKind, OperationState};
+    use launcher_core::journal_store;
+    let (root, prefs) = engine_fixture("preview");
+    let render = root.join("game/Project/Binaries/Win64/Game-Win64-Shipping.exe");
+    let dir = render.parent().unwrap().join("dlssg_sm86");
+    std::fs::create_dir(&dir).unwrap();
+    let record = process_fixture_journal(&root, render, "0123456789abcdef0123456789abcdef");
+    let mut j = journal_store::load(&record).unwrap().unwrap();
+    j.operations.push(Operation::new(
+        OperationKind::Directory,
+        dir.display().to_string(),
+        OperationState::Done,
+    ));
+    let report = root.join("response.json");
+    for valid in [true, false] {
+        if !valid {
+            j.operations[0].path = root.display().to_string();
+        }
+        journal_store::save_atomic(&record, &j).unwrap();
+        let before = std::fs::read(&record).unwrap();
+        let status = Command::new(binary())
+            .args([
+                "--engine",
+                "restore",
+                "--dry-run",
+                "--game",
+                "fixture",
+                "--root",
+            ])
+            .arg(&root)
+            .arg("--preferences")
+            .arg(&prefs)
+            .arg("--report")
+            .arg(&report)
+            .status()
+            .unwrap();
+        let response: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+        if valid {
+            assert!(status.success(), "{response}");
+            assert_eq!(response["code"], "restore-preview");
+            assert!(response["message"].as_str().unwrap().contains("directory "));
+        } else {
+            assert_eq!(status.code(), Some(2));
+            assert!(response["error"].is_string());
+        }
+        assert_eq!(std::fs::read(&record).unwrap(), before);
+        assert!(dir.is_dir());
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }

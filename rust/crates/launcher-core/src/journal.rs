@@ -230,12 +230,10 @@ impl Journal {
             .map_err(|error| Error::invalid(format!("部署记录无法序列化：{error}")))
     }
 
-    /// 完整校验：版本、GameId、会话标识。恢复流程必须在使用记录前调用。
+    /// 基础校验。逐操作校验还需要实际记录位置和允许的链接，见 restore::validate_recovery。
     pub fn validate(&self) -> Result<()> {
         self.check_version()?;
-        if self.game_id.trim().is_empty() {
-            return Err(Error::invalid("部署记录缺少 GameId。"));
-        }
+        validate_game_id(&self.game_id)?;
         if !is_valid_session(&self.session) {
             return Err(Error::invalid(format!(
                 "部署记录会话标识非法：{}",
@@ -301,6 +299,17 @@ impl Journal {
     pub fn is_dlssg_only(&self) -> bool {
         self.deployment_mode == Some(DeploymentMode::DlssgOnly)
     }
+}
+
+pub(crate) fn validate_game_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    {
+        return Err(Error::invalid("部署记录 GameId 非法。"));
+    }
+    Ok(())
 }
 
 /// 会话标识：32 位十六进制（`[guid]::NewGuid().ToString('N')`）。

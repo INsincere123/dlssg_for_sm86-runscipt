@@ -11,7 +11,7 @@
 //! | Engine.ini 原件 | `<项目目录>\Saved\Config\Windows\Engine.ini` |
 //! | 明文配置源 | `<启动器根>\配置\<gameId>\Engine.ini` |
 //! | 运行时副本 | `%TEMP%\dlssg_sm86-<gameId>-<pid>.ini` |
-//! | 备份 | `%TEMP%\dlssg_sm86-<gameId>-<pid>.bak.ini` |
+//! | 备份 | `<配置目录>\Engine.ini.dlssg_sm86-<gameId>-<pid>.bak` |
 //! | 部署记录 | `<启动器根>\.state\<gameId>\active.json` |
 
 use std::path::{Path, PathBuf};
@@ -323,10 +323,10 @@ pub fn plan(profile: &GameProfile, paths: &PlatformPaths) -> Result<RunPlan> {
     } else {
         &paths.temp_directory
     };
-    let backup_path = if profile.keep_deployment_on_exit && deploy_engine {
+    let backup_path = if deploy_engine {
         engine_path.with_file_name(format!("Engine.ini.{stem}.bak"))
     } else {
-        runtime_directory.join(format!("{stem}.bak.ini"))
+        PathBuf::new()
     };
     Ok(RunPlan {
         game_id: profile.id.clone(),
@@ -343,7 +343,11 @@ pub fn plan(profile: &GameProfile, paths: &PlatformPaths) -> Result<RunPlan> {
         engine_path,
         engine_source,
         runtime_path: runtime_directory.join(format!("{stem}.ini")),
-        engine_runtime_path: runtime_directory.join(format!("{stem}-engine.ini")),
+        engine_runtime_path: if deploy_engine {
+            runtime_directory.join(format!("{stem}-engine.ini"))
+        } else {
+            PathBuf::new()
+        },
         backup_path,
         journal_path,
         proxy_index: profile.proxy_index,
@@ -764,7 +768,10 @@ pub fn stop(
 
     let existing = journal_store::load_for_game(launcher_root, &profile.id)?;
     let mut paths = match &existing {
-        Some((_, journal)) => recorded_processes(journal, Some(profile))?,
+        Some((path, journal)) => {
+            validate_record(launcher_root, path, journal)?;
+            recorded_processes(journal, Some(profile))?
+        }
         None => profile_processes(profile)?,
     };
 
@@ -840,10 +847,43 @@ pub fn restore_existing(
     let (path, journal) = journal_store::load_for_game(launcher_root, game_id)?
         .ok_or_else(|| Error::invalid(format!("没有找到部署记录：{game_id}（无需恢复）")))?;
     if dry_run {
-        return Ok(format!("恢复计划：{}", path.display()));
+        validate_record(launcher_root, &path, &journal)?;
+        let mut steps = vec![format!("恢复计划：{}", path.display())];
+        for index in journal.restore_order_indices() {
+            let op = &journal.operations[index];
+            if op.state != launcher_core::journal::OperationState::Restored {
+                steps.push(format!("{} {}", op.kind.as_str(), op.path));
+            }
+        }
+        return Ok(steps.join("\n"));
     }
     let processes = recorded_processes(&journal, profile)?;
     restore_record(launcher_root, path, journal, &processes)
+}
+
+fn recovery_payload(root: &Path, journal: &Journal) -> Result<(ProxyChoice, PathBuf)> {
+    let proxy = ProxyChoice::recorded(journal.proxy_name.as_deref())?;
+    let payload = journal_resource_root(journal, proxy).unwrap_or_else(|| resource_root_of(root));
+    // 允许旧布局、bin 与仓库开发布局，不能只凭一条待校验链接指定任意负载根。
+    let context = launcher_core::path::PathContext::current()?;
+    let key = context.normalize_path(&payload)?;
+    for candidate in [root.to_owned(), root.join("bin")]
+        .into_iter()
+        .chain(repository_root_of(root))
+    {
+        if context.normalize_path(&candidate)? == key {
+            return Ok((proxy, candidate));
+        }
+    }
+    Err(Error::invalid(
+        "记录中的代理目标不属于当前启动器的资源目录，已保留部署。",
+    ))
+}
+
+fn validate_record(root: &Path, path: &Path, journal: &Journal) -> Result<()> {
+    let (proxy, payload) = recovery_payload(root, journal)?;
+    let deployment = Deployment::new(&payload, Path::new(&journal.render), proxy);
+    launcher_core::restore::validate_recovery(journal, path, &deployment.recovery_links())
 }
 
 fn restore_record(
@@ -855,21 +895,7 @@ fn restore_record(
     use launcher_core::journal_store;
 
     let render = std::path::PathBuf::from(&journal.render);
-    // 残留检查必须用**记录里的那个代理**：以前写死成 1（version.dll），
-    // 于是用 winmm 部署的游戏在恢复后会被"version.dll 残留"误报（那个文件其实是别人的）。
-    let recorded_proxy = journal
-        .proxy_name
-        .as_deref()
-        .unwrap_or("version.dll")
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or("version.dll")
-        .to_owned();
-    let proxy =
-        ProxyChoice::from_name(&recorded_proxy).unwrap_or_else(|_| ProxyChoice::default_choice());
-    // 负载根优先按记录反推（换过布局也能找到当初那份资源），推不出来再用约定规则。
-    let resource_root =
-        journal_resource_root(&journal, proxy).unwrap_or_else(|| resource_root_of(launcher_root));
+    let (proxy, resource_root) = recovery_payload(launcher_root, &journal)?;
     let state = journal_store::DeploymentSession::resume(
         &launcher_win::WinMutexOps,
         path.clone(),
@@ -894,23 +920,7 @@ fn restore_deployment(
     use launcher_core::{resources, restore};
 
     let ops = launcher_win::WinSymlinkOps;
-    let mut allowed_links: Vec<_> = deployment
-        .all_specs()
-        .into_iter()
-        .map(|spec| (spec.path, spec.target))
-        .collect();
-    allowed_links.extend(
-        state
-            .journal()
-            .operations_of(launcher_core::journal::OperationKind::Diagnostic)
-            .into_iter()
-            .map(|operation| {
-                (
-                    deployment.render_dir.join("dlssg_sm86.ini"),
-                    PathBuf::from(&operation.path),
-                )
-            }),
-    );
+    let allowed_links = deployment.recovery_links();
     let outcome = restore::restore(
         &mut state,
         &ops,
@@ -1217,7 +1227,7 @@ pub fn execute(
     let existing = journal_store::load_for_game(launcher_root, &plan.game_id)?;
     if let (true, Some((path, record))) = (options.dry_run, existing.as_ref()) {
         use launcher_core::journal::OperationState;
-        record.validate()?;
+        validate_record(launcher_root, path, record)?;
         summary
             .steps
             .push(format!("restore-required:{}", path.display()));
@@ -1258,7 +1268,10 @@ pub fn execute(
         false,
         None,
         false,
-        None,
+        plan.engine_path
+            .as_os_str()
+            .is_empty()
+            .then_some(journal::DeploymentMode::DlssgOnly),
         &plan.proxy_relative,
     );
     // dry-run 不写记录：只按计划模拟每一步。
@@ -1302,6 +1315,7 @@ pub fn execute(
     }
 
     let cancellation = launcher_win::activate::SessionCancellation::create(&record.session)?;
+    let mut foreign_proxies = Vec::new();
     let mut state = journal_store::DeploymentSession::begin(
         &mutex,
         launcher_root,
@@ -1310,24 +1324,40 @@ pub fn execute(
         |record| {
             ensure_processes_stopped(&processes, true)?;
             record.processes = Some(processes.clone());
-            resources::check_proxy_link(&deployment, &ops)?;
-            if plan.keep_deployment_on_exit {
-                let engine_files = [&plan.engine_runtime_path, &plan.backup_path];
-                for path in std::iter::once(&plan.runtime_path).chain(
-                    engine_files
-                        .into_iter()
-                        .filter(|_| !plan.engine_path.as_os_str().is_empty()),
-                ) {
-                    match std::fs::symlink_metadata(path) {
-                        Ok(_) => {
-                            return Err(Error::invalid(format!(
-                                "部署文件已存在，已保留：{}",
-                                path.display()
-                            )));
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(Error::io(path, error)),
+            launcher_core::restore::validate_recovery(
+                record,
+                &launcher_root.join(journal_store::state_relative_path(&record.game_id)),
+                &deployment.recovery_links(),
+            )?;
+            foreign_proxies = resources::assert_deployment(
+                &deployment,
+                plan.settings.requires_super_resolution_resources(),
+                &ops,
+            )?
+            .foreign;
+            diagnostic::check_diagnostic_link(
+                &ops,
+                &plan.render_directory.join("dlssg_sm86.ini"),
+                &plan.runtime_path,
+            )?;
+            for path in [
+                &plan.runtime_path,
+                &plan.engine_runtime_path,
+                &plan.backup_path,
+            ] {
+                if path.as_os_str().is_empty() {
+                    continue;
+                }
+                journal_store::assert_ordinary_parents(path)?;
+                match std::fs::symlink_metadata(path) {
+                    Ok(_) => {
+                        return Err(Error::invalid(format!(
+                            "部署文件已存在，已保留：{}",
+                            path.display()
+                        )));
                     }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(Error::io(path, error)),
                 }
             }
             if !plan.engine_path.as_os_str().is_empty() {
@@ -1357,6 +1387,9 @@ pub fn execute(
             plan.render_executable.display()
         ),
     );
+    for path in foreign_proxies {
+        note(&mut log, &format!("保留其他代理并共存：{}", path.display()));
+    }
     // 目录在 Steam 库里却按 Direct 启动：这类游戏（Steamworks）被直接启动时常常让 Steam
     // 重启自己，部署会在真正在跑的进程出现之前就被恢复——日志上"部署完成"，游戏却没注入。
     if !plan.launch_mode.eq_ignore_ascii_case("Steam") {
@@ -1854,7 +1887,7 @@ mod tests {
         assert!(!automatic.keep_deployment_on_exit);
         assert_eq!(
             automatic.backup_path.parent(),
-            Some(paths.temp_directory.as_path())
+            automatic.engine_path.parent()
         );
 
         profile.keep_deployment_on_exit = true;
@@ -1969,11 +2002,11 @@ mod tests {
         launcher_core::journal::Journal::initialize(
             &plan.game_id,
             "0123456789abcdef0123456789abcdef",
-            0,
+            4242,
             String::new(),
             &plan.render_directory,
             &plan.engine_path,
-            &plan.engine_runtime_path,
+            &std::env::temp_dir().join(format!("dlssg_sm86-{}-4242-engine.ini", plan.game_id)),
             &plan.backup_path,
             false,
             None,
@@ -2507,9 +2540,8 @@ mod tests {
         );
         assert_eq!(
             plan.backup_path,
-            paths
-                .temp_directory
-                .join("dlssg_sm86-wuthering-4242.bak.ini")
+            plan.engine_path
+                .with_file_name("Engine.ini.dlssg_sm86-wuthering-4242.bak")
         );
         assert_eq!(
             plan.journal_path,

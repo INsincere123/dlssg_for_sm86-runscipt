@@ -102,6 +102,7 @@ unsafe extern "system" {
         directory: *const u16,
         show: i32,
     ) -> Handle;
+    fn MoveFileExW(source: *const u16, destination: *const u16, flags: u32) -> i32;
     fn CreateFileW(
         name: *const u16,
         access: u32,
@@ -370,6 +371,15 @@ impl Drop for Spawned {
 pub struct WinSymlinkOps;
 
 impl SymlinkOps for WinSymlinkOps {
+    fn rename_new(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        let (source, destination) = (path_wide(from), path_wide(to));
+        // 两个缓冲区均以 NUL 结尾，调用期间有效。flags=0 禁止覆盖及跨卷复制。
+        if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), 0) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     fn create(&self, link: &Path, target: &Path, target_is_dir: bool) -> Result<()> {
         let mut flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
         if target_is_dir {
@@ -434,7 +444,7 @@ impl SymlinkOps for WinSymlinkOps {
             return Err(Error::io(path, std::io::Error::last_os_error()));
         }
         let data = &buffer[..returned as usize];
-        parse_reparse(path, data)
+        parse_reparse(path, data, attributes & FILE_ATTRIBUTE_DIRECTORY != 0)
     }
 
     fn remove(&self, path: &Path) -> Result<()> {
@@ -474,7 +484,7 @@ fn last_error_code() -> u32 {
 }
 
 /// 解析 `REPARSE_DATA_BUFFER`。返回 `None` 表示不是链接类重解析点。
-fn parse_reparse(path: &Path, data: &[u8]) -> Result<Option<LinkInfo>> {
+fn parse_reparse(path: &Path, data: &[u8], target_is_dir: bool) -> Result<Option<LinkInfo>> {
     if data.len() < 8 {
         return Ok(None);
     }
@@ -493,8 +503,7 @@ fn parse_reparse(path: &Path, data: &[u8]) -> Result<Option<LinkInfo>> {
     let is_symlink = kind == LinkKind::SymbolicLink;
     let target = target_path_of(data, is_symlink)
         .ok_or_else(|| Error::invalid(format!("重解析数据没有可解析的目标：{}", path.display())))?;
-    let attribute = unsafe { GetFileAttributesW(path_wide(&target).as_ptr()) };
-    let target_is_dir = attribute != u32::MAX && attribute & FILE_ATTRIBUTE_DIRECTORY != 0;
+    // 使用链接自身声明的目录属性，目标缺失时也可识别目录链接。
     Ok(Some(LinkInfo {
         kind,
         target,

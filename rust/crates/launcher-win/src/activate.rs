@@ -286,14 +286,16 @@ mod tests {
 
     #[test]
     fn a_signal_reaches_the_waiter() {
-        let event = ActivationEvent::create().expect("事件");
+        // 隔离真实托盘的激活事件，避免测试信号被其他窗口消费。
+        let name = format!("Local\\DlssgLauncherTest-{}", std::process::id());
+        let event = ActivationEvent::create_named(&name).expect("事件");
         let (sender, receiver) = std::sync::mpsc::channel();
         spawn_waiter(event, move || {
             let _ = sender.send(());
         });
         // 起线程需要一点时间；信号是自动重置事件，早发也没关系（会留在"已通知"状态）。
         std::thread::sleep(std::time::Duration::from_millis(50));
-        let shipped = request_activation("DLSSG 启动器（测试：不存在的窗口标题）");
+        let shipped = signal_named(&name);
         assert!(shipped, "应当发出激活信号");
         assert!(
             receiver

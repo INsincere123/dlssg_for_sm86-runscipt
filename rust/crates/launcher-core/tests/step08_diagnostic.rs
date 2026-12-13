@@ -32,9 +32,9 @@ fn setup(name: &str) -> Fixture {
     let render = root.join("render");
     let state = root.join("state");
     std::fs::create_dir_all(&render).expect("渲染目录");
-    std::fs::create_dir_all(&state).expect("状态目录");
+    std::fs::create_dir_all(state.join(".state/fixture")).expect("状态目录");
     Fixture {
-        temp: root.join("dlssg_sm86-nte-4242.ini"),
+        temp: state.join(".state/fixture/dlssg_sm86-fixture-4242.ini"),
         root,
         render,
         state,
@@ -47,6 +47,7 @@ fn journal(fixture: &Fixture) -> Journal {
             .expect("样本");
     journal.game_id = "fixture".to_owned();
     journal.session = SESSION.to_owned();
+    journal.script_pid = 4242;
     journal.render = fixture.render.to_string_lossy().into_owned();
     journal.engine = String::new();
     journal.runtime = String::new();

@@ -63,6 +63,13 @@ bin\dlssg_sm86\rr\{rr_kernels,nvngx_dlssd}.dll
 配置锁按实际 Engine.ini 路径计算，与 PowerShell 入口共用。部署或启动失败时，报告会同时包含
 原始错误和回滚结果。回滚或残留检查失败时保留记录，处理冲突后可重试「恢复原状」。
 
+部署前引擎会持锁核对所选代理、其他代理和资源目录。指向本项目的其他代理链接、异常资源根、普通目录占用资源位置或链接目标不符都会中止部署。未选中的第三方代理文件会保留并记入日志。
+
+启用画质部署时，原件备份始终放在 `Engine.ini` 同目录，文件名为 `Engine.ini.dlssg_sm86-<gameId>-<pid>.bak`。
+同名备份或临时文件已存在时停止，不覆盖。普通运行的副本在 `%TEMP%`，保留部署时放在该游戏的 `.state` 子目录。
+恢复会先检查整份记录的部署模式、操作路径、链接目标和哈希字段，兼容原 `%TEMP%` 备份和旧脚本的同目录命名。
+记录不符时保留现场。请使用原运行根和原用户环境重试，勿删除记录或备份。
+
 新记录同时保存渲染 EXE 和独立官方启动器的完整路径。手动恢复会核验这些进程均已退出，
 无法读取同名候选的路径时会保留部署。旧记录需要原游戏偏好来补足路径。
 
@@ -190,6 +197,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\pack.ps1 -Force -Com
   见 `docs/M4-REPORT.md` §6，实现见 `launcher-win/src/fontmap.rs`。
 
 ## 调试与验收入口
+
+`--dry-run` 仅限 `--engine run` 和 `--engine restore`。预览不启动或结束游戏，也不修改部署，可写报告及状态文件。
+恢复预览返回 `restore-preview` 和计划，实际恢复成功返回 `restored`。`stop`、`check` 或 `--gpu` 搭配 `--dry-run` 返回参数错误（退出码 2）。
+`--skip-launch` 会实际部署并恢复，只跳过启动游戏。
 
 ```powershell
 # 引擎：只检查 / 真跑 / 恢复

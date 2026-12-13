@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config;
 use crate::error::{Error, Result};
-use crate::journal::{OperationKind, OperationState};
+use crate::journal::{Operation, OperationKind, OperationState};
 use crate::journal_store::DeploymentSession;
 use crate::ops::SymlinkOps;
 
@@ -99,13 +99,52 @@ pub fn prepare_engine_config(
         return Err(Error::invalid("仅 DLSSG 模式禁止画面配置操作。"));
     }
 
-    // 0) 先检查原件：链接或目录一律拒绝，且必须在动手之前（否则会留下半个副本）
-    if let Ok(metadata) = std::fs::symlink_metadata(&spec.engine_path) {
-        if metadata.is_dir() || metadata.file_type().is_symlink() {
-            return Err(Error::invalid(format!(
-                "原 Engine.ini 是链接或目录，拒绝替换：{}",
-                spec.engine_path.display()
-            )));
+    // 只复用当前会话确实已完成的同一条链接，不重新写副本或备份。
+    if let Some(link) = ops.inspect(&spec.engine_path)? {
+        if link.kind == crate::ops::LinkKind::SymbolicLink
+            && !link.target_is_dir
+            && link.target.is_absolute()
+            && same_path(&link.target, &spec.runtime_path)?
+            && session
+                .journal()
+                .operations_of(OperationKind::EngineLink)
+                .iter()
+                .any(|op| {
+                    op.state == OperationState::Done
+                        && Path::new(&op.path) == spec.engine_path
+                        && Path::new(&op.target) == spec.runtime_path
+                })
+        {
+            return Ok(PrepareOutcome {
+                link_reused: true,
+                ..Default::default()
+            });
+        }
+        return Err(Error::invalid(
+            "原 Engine.ini 已被占用（链接或目录），拒绝替换。",
+        ));
+    }
+    for path in [&spec.engine_path, &spec.runtime_path, &spec.backup_path] {
+        crate::journal_store::assert_ordinary_parents(path)?;
+        match std::fs::symlink_metadata(path) {
+            Ok(meta)
+                if path == &spec.engine_path
+                    && meta.is_file()
+                    && !crate::journal_store::is_reparse(&meta) => {}
+            Ok(_) if path == &spec.engine_path => {
+                return Err(Error::invalid(format!(
+                    "原 Engine.ini 是链接或目录，拒绝替换：{}",
+                    path.display()
+                )));
+            }
+            Ok(_) => {
+                return Err(Error::invalid(format!(
+                    "部署文件已存在，已保留：{}",
+                    path.display()
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::io(path, e)),
         }
     }
 
@@ -122,13 +161,11 @@ pub fn prepare_engine_config(
     // 1) 只读运行时副本
     let runtime_index =
         session.start_operation(OperationKind::Runtime, path_text(&spec.runtime_path)?)?;
-    // 上一次准备留下的副本是只读的：同一路径归我们所有，先清属性再覆盖。
-    if spec.runtime_path.exists() {
-        clear_readonly(&spec.runtime_path)?;
-    }
     let bytes = runtime_copy_bytes(&spec.marker, &source_text);
-    std::fs::write(&spec.runtime_path, &bytes)
+    let mut file = session.create_temporary(runtime_index, &spec.runtime_path)?;
+    std::io::Write::write_all(&mut file, &bytes)
         .map_err(|error| Error::io(&spec.runtime_path, error))?;
+    drop(file);
     set_readonly(&spec.runtime_path)?;
     session.complete_operation(runtime_index)?;
     outcome.runtime_written = true;
@@ -136,41 +173,48 @@ pub fn prepare_engine_config(
     // 2) 备份原件（不存在就跳过；链接或目录一律拒绝）
     let original = std::fs::symlink_metadata(&spec.engine_path);
     match original {
+        Ok(meta) if !meta.is_file() || crate::journal_store::is_reparse(&meta) => {
+            return Err(Error::invalid("原件类型已变化，已停止备份。"));
+        }
         Ok(_) => {
             let hash = crate::path::file_hash_or_none(&spec.engine_path)?
                 .ok_or_else(|| Error::invalid("原件在准备过程中消失。".to_owned()))?;
+            if !session.journal().original_existed
+                || session.journal().original_hash.as_deref() != Some(&hash)
+            {
+                return Err(Error::invalid("原件在部署过程中已变化，已停止备份。"));
+            }
             outcome.original_hash = Some(hash.clone());
-            let index =
-                session.start_operation(OperationKind::Backup, path_text(&spec.engine_path)?)?;
-            session.set_operation_target(index, path_text(&spec.backup_path)?)?;
-            session.set_operation_hash(index, hash)?;
-            std::fs::rename(&spec.engine_path, &spec.backup_path)
+            let index = session.start_intent(
+                Operation::new(
+                    OperationKind::Backup,
+                    path_text(&spec.engine_path)?,
+                    OperationState::Intent,
+                )
+                .with_target(path_text(&spec.backup_path)?)
+                .with_hash(hash),
+            )?;
+            ops.rename_new(&spec.engine_path, &spec.backup_path)
                 .map_err(|error| Error::io(&spec.engine_path, error))?;
             session.complete_operation(index)?;
             outcome.backup_moved = true;
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && !session.journal().original_existed => {}
         Err(error) => return Err(Error::io(&spec.engine_path, error)),
     }
 
     // 3) 引擎链接
     let target = path_text(&spec.runtime_path)?;
-    let existing = ops.inspect(&spec.engine_path)?;
-    if let Some(link) = existing {
-        if link.kind == crate::ops::LinkKind::SymbolicLink
-            && same_path(&link.target, Path::new(&target))?
-        {
-            outcome.link_reused = true;
-            return Ok(outcome);
-        }
-        return Err(Error::invalid(format!(
-            "Engine.ini 位置已被占用且不是本次的链接：{}",
-            spec.engine_path.display()
-        )));
-    }
-    let index =
-        session.start_operation(OperationKind::EngineLink, path_text(&spec.engine_path)?)?;
-    session.set_operation_target(index, target)?;
+    let index = session.start_intent(
+        Operation::new(
+            OperationKind::EngineLink,
+            path_text(&spec.engine_path)?,
+            OperationState::Intent,
+        )
+        .with_target(target),
+    )?;
     ops.create(&spec.engine_path, &spec.runtime_path, false)?;
     session.complete_operation(index)?;
     outcome.link_created = true;

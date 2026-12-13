@@ -262,9 +262,11 @@ mod tests {
     #[test]
     fn save_then_load_round_trips_and_leaves_no_temp() {
         let path = scratch("round-trip");
-        let mut preferences = Preferences::default();
-        preferences.auto_hide = false;
-        preferences.window_position = Some([-800, 120]);
+        let mut preferences = Preferences {
+            auto_hide: false,
+            window_position: Some([-800, 120]),
+            ..Default::default()
+        };
         preferences.upsert(GameProfile::new(
             "steam-2358720",
             "黑神话：悟空",

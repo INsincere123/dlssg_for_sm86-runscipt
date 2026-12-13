@@ -46,8 +46,8 @@ fn setup(name: &str) -> Fixture {
     std::fs::write(&source, SOURCE).expect("配置源");
     Fixture {
         engine: render.join("Engine.ini"),
-        runtime: root.join("dlssg_sm86-engine-1234.ini"),
-        backup: root.join("Engine.backup.ini"),
+        runtime: render.join("Engine.fixture-runtime.ini"),
+        backup: render.join("Engine.ini.before-fixture-link"),
         root,
         render,
         source,
@@ -364,4 +364,36 @@ fn engine_link_must_target_the_runtime_copy() {
     .expect_err("应拒绝");
     assert!(error.to_string().contains("已被占用"), "实际：{error}");
     session.finish().expect("收尾");
+}
+
+#[test]
+fn occupied_backup_or_runtime_is_never_overwritten() {
+    for backup in [true, false] {
+        let fixture = setup(if backup {
+            "backup-exists"
+        } else {
+            "runtime-exists"
+        });
+        let occupied = if backup {
+            &fixture.backup
+        } else {
+            &fixture.runtime
+        };
+        std::fs::write(occupied, "unrelated").unwrap();
+        std::fs::write(&fixture.engine, ORIGINAL).unwrap();
+        let mutex = FakeMutexOps::new();
+        let mut session =
+            DeploymentSession::open(&mutex, &fixture.state, &fixture.render, journal(&fixture))
+                .unwrap();
+        prepare_engine_config(
+            &mut session,
+            &FakeSymlinkOps::new(),
+            &spec(&fixture, RuntimeMarker::Wuthering),
+            false,
+        )
+        .unwrap_err();
+        assert!(session.journal().operations.is_empty());
+        assert_eq!(std::fs::read(occupied).unwrap(), b"unrelated");
+        assert_eq!(std::fs::read(&fixture.engine).unwrap(), ORIGINAL.as_bytes());
+    }
 }

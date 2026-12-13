@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
-use crate::journal::OperationKind;
+use crate::journal::{Operation, OperationKind, OperationState};
 use crate::journal_store::DeploymentSession;
 use crate::ops::SymlinkOps;
 
@@ -99,6 +99,18 @@ impl ProxyChoice {
             .position(|candidate| candidate.eq_ignore_ascii_case(&wanted))
             .map(|index| Self { index })
             .ok_or_else(|| Error::invalid(format!("不是受支持的代理名：{name}")))
+    }
+
+    /// PS 保存文件名，Rust 也可能保存相对路径。其他路径不得退回代理 1。
+    pub fn recorded(value: Option<&str>) -> Result<Self> {
+        let value = value.unwrap_or("version.dll").replace('/', "\\");
+        let choice = Self::from_name(value.rsplit('\\').next().unwrap_or_default())?;
+        if !value.eq_ignore_ascii_case(choice.name())
+            && !value.eq_ignore_ascii_case(&choice.relative().to_string_lossy())
+        {
+            return Err(Error::invalid("部署记录的代理路径非法。"));
+        }
+        Ok(choice)
     }
 
     pub fn default_choice() -> Self {
@@ -200,6 +212,18 @@ impl<'a> Deployment<'a> {
         }
     }
 
+    /// 恢复时即使升级移除了 SR/RR 资源，也必须能安全拆除原链接。
+    pub fn recovery_links(&self) -> Vec<(PathBuf, PathBuf)> {
+        let mut links = vec![(self.proxy_path(), self.proxy_target())];
+        links.extend(RESOURCE_DIRS.iter().map(|name| {
+            (
+                self.resource_root().join(name),
+                self.project_root.join("dlssg_sm86").join(name),
+            )
+        }));
+        links
+    }
+
     /// 部署与恢复都要认的链接集合：代理在前，与 `linkSpecs[0]` 一致。
     pub fn all_specs(&self) -> Vec<LinkSpec> {
         let mut specs = vec![self.proxy_spec()];
@@ -255,8 +279,9 @@ pub fn scan_other_proxies(deployment: &Deployment<'_>, ops: &dyn SymlinkOps) -> 
         let info = ops.inspect(&path)?;
         let points_into_project = match &info {
             Some(link) => {
-                let target = crate::path::PathContext::current()?
-                    .full_path(&link.target.to_string_lossy())?;
+                let target =
+                    crate::path::PathContext::with_working_directory(deployment.render_dir)
+                        .full_path(&link.target.to_string_lossy())?;
                 let target = target.trim_end_matches('\\').to_lowercase();
                 info_kind_matches(link, &target, &project_prefix)
             }
@@ -275,7 +300,7 @@ fn info_kind_matches(link: &crate::ops::LinkInfo, target: &str, project_prefix: 
     link.kind == crate::ops::LinkKind::SymbolicLink && target.starts_with(project_prefix)
 }
 
-/// 部署前检查：资源齐全、旧链接不残留、资源根是普通目录、5 个资源位置无冲突。
+/// 部署前检查核心资源、代理、资源根及六个资源位置。
 ///
 /// 对应 `Assert-DlssgDeployment`（`LauncherResources.ps1:84-122`）。
 pub fn assert_deployment(
@@ -293,35 +318,63 @@ pub fn assert_deployment(
         )));
     }
 
-    let root = deployment.resource_root();
-    if let Ok(metadata) = std::fs::symlink_metadata(&root) {
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            return Err(Error::invalid(format!(
-                "Resource root must be an ordinary directory: {}",
-                root.display()
-            )));
-        }
-    }
-
+    check_proxy_link(deployment, ops)?;
+    check_resource_root(deployment, ops)?;
     for spec in deployment.resource_specs() {
-        if !exists_as_link_or_file(ops, &spec.path)? {
-            continue;
-        }
-        let matches = match ops.inspect(&spec.path)? {
-            Some(link) => {
-                link.kind == crate::ops::LinkKind::SymbolicLink
-                    && same_path(&link.target, &spec.target)?
-            }
-            None => false,
-        };
-        if !matches {
+        check_resource_slot(&spec, ops)?;
+    }
+    // 可选源缺失时也不能放过游戏侧旧链接，否则恢复必定报残留。
+    for name in OPTIONAL_DIRS {
+        let path = deployment.resource_root().join(name);
+        if !deployment
+            .project_root
+            .join("dlssg_sm86")
+            .join(name)
+            .is_dir()
+            && exists_as_link_or_file(ops, &path)?
+        {
             return Err(Error::invalid(format!(
                 "Resource path conflict (preserved): {}",
-                spec.path.display()
+                path.display()
             )));
         }
     }
     Ok(scan)
+}
+
+fn check_resource_root(deployment: &Deployment<'_>, ops: &dyn SymlinkOps) -> Result<()> {
+    let root = deployment.resource_root();
+    crate::journal_store::assert_ordinary_parents(&root)?;
+    let ordinary = match std::fs::symlink_metadata(&root) {
+        Ok(meta) => meta.is_dir() && !crate::journal_store::is_reparse(&meta),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => return Err(Error::io(&root, e)),
+    };
+    if !ordinary || ops.inspect(&root)?.is_some() {
+        return Err(Error::invalid(format!(
+            "Resource root must be an ordinary directory: {}",
+            root.display()
+        )));
+    }
+    Ok(())
+}
+
+fn check_resource_slot(spec: &LinkSpec, ops: &dyn SymlinkOps) -> Result<bool> {
+    if !exists_as_link_or_file(ops, &spec.path)? {
+        return Ok(false);
+    }
+    if let Some(link) = ops.inspect(&spec.path)?
+        && link.kind == crate::ops::LinkKind::SymbolicLink
+        && link.target_is_dir == spec.target_is_dir
+        && link.target.is_absolute()
+        && same_path(&link.target, &spec.target)?
+    {
+        return Ok(true);
+    }
+    Err(Error::invalid(format!(
+        "Resource path conflict (preserved): {}",
+        spec.path.display()
+    )))
 }
 
 /// 一次资源安装的结果。
@@ -344,7 +397,8 @@ pub fn install_resources(
 ) -> Result<InstallOutcome> {
     let mut outcome = InstallOutcome::default();
     for spec in deployment.resource_specs() {
-        if exists_as_link_or_file(ops, &spec.path)? {
+        check_resource_root(deployment, ops)?;
+        if check_resource_slot(&spec, ops)? {
             if !dry_run {
                 register_reused_link(session, &spec)?;
             }
@@ -367,8 +421,7 @@ pub fn install_resources(
             session.complete_operation(index)?;
             outcome.directory_created = Some(deployment.resource_root());
         }
-        let index = session.start_operation(OperationKind::Link, path_text(&spec.path)?)?;
-        session.set_operation_target(index, path_text(&spec.target)?)?;
+        let index = start_link(session, &spec)?;
         ops.create(&spec.path, &spec.target, spec.target_is_dir)?;
         session.complete_operation(index)?;
         outcome.created.push(spec);
@@ -394,8 +447,7 @@ pub fn install_proxy_link(
     if outcome == LinkOutcome::Reused {
         register_reused_link(session, &spec)?;
     } else {
-        let index = session.start_operation(OperationKind::Link, path_text(&spec.path)?)?;
-        session.set_operation_target(index, path_text(&spec.target)?)?;
+        let index = start_link(session, &spec)?;
         ops.create(&spec.path, &spec.target, false)?;
         session.complete_operation(index)?;
     }
@@ -407,6 +459,8 @@ pub fn check_proxy_link(deployment: &Deployment<'_>, ops: &dyn SymlinkOps) -> Re
     let spec = deployment.proxy_spec();
     if let Some(info) = ops.inspect(&spec.path)? {
         let matches = info.kind == crate::ops::LinkKind::SymbolicLink
+            && !info.target_is_dir
+            && info.target.is_absolute()
             && same_path(&info.target, &spec.target)?;
         if !matches {
             return Err(Error::invalid(format!(
@@ -493,17 +547,26 @@ pub struct UndoOutcome {
     pub root_removed: bool,
 }
 
+fn start_link(session: &mut DeploymentSession<'_>, spec: &LinkSpec) -> Result<usize> {
+    session.start_intent(
+        Operation::new(
+            OperationKind::Link,
+            path_text(&spec.path)?,
+            OperationState::Intent,
+        )
+        .with_target(path_text(&spec.target)?),
+    )
+}
+
 fn register_reused_link(session: &mut DeploymentSession<'_>, spec: &LinkSpec) -> Result<()> {
     let path = path_text(&spec.path)?;
-    let target = path_text(&spec.target)?;
     let already = session.journal().operations.iter().any(|operation| {
         operation.kind == OperationKind::Link && same_text(&operation.path, &path)
     });
     if already {
         return Ok(());
     }
-    let index = session.start_operation(OperationKind::Link, path)?;
-    session.set_operation_target(index, target)?;
+    let index = start_link(session, spec)?;
     session.complete_operation(index)
 }
 
