@@ -111,6 +111,15 @@ fn junction_is_reported_as_junction_not_symbolic_link() {
     }
     let info = ops.inspect(&link).expect("查询").expect("应有重解析点");
     assert_eq!(info.kind, LinkKind::Junction, "junction 不能被当成符号链接");
+    let nested = link.join("Saved/Config/Windows");
+    assert!(launcher_core::engine_config::validate_config_directory(&nested).is_err());
+    assert!(!target.join("Saved").exists());
+    let deployment = launcher_core::resources::Deployment::new(
+        &scratch.root,
+        &link,
+        launcher_core::resources::ProxyChoice::default_choice(),
+    );
+    assert!(launcher_core::resources::claim_storage(&deployment).is_err());
     ops.remove(&link).expect("删除 junction 本身");
     assert!(target.is_dir(), "junction 目标必须保留");
 }

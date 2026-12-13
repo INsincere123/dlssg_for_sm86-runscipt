@@ -85,6 +85,30 @@ pub fn read_source_text(source_path: &Path) -> Result<String> {
     Ok(config::decode(&bytes)?.text)
 }
 
+/// 预检、画质表单和部署共用。只读检查，允许现有普通目录下的末级目录尚未创建。
+pub fn validate_config_directory(directory: &Path) -> Result<()> {
+    crate::journal_store::checked_path(&path_text(directory)?)
+        .map_err(|_| Error::invalid("请填写游戏配置目录的绝对路径，不可包含上级跳转。"))?;
+    if directory
+        .file_name()
+        .is_none_or(|name| name.eq_ignore_ascii_case("Engine.ini"))
+    {
+        return Err(Error::invalid(
+            "请指定游戏配置目录，不要填写卷根或 Engine.ini 文件名。",
+        ));
+    }
+    crate::journal_store::assert_ordinary_parents(&directory.join("Engine.ini"))
+        .map_err(|e| Error::invalid(format!("游戏配置目录或其上级路径不可用：{e}")))?;
+    // 不允许把已离线的卷或不可用的共享目录当成可以首次创建的路径。
+    if !directory.ancestors().any(Path::is_dir) {
+        return Err(Error::invalid(format!(
+            "找不到可用的游戏配置目录上级路径：{}",
+            directory.display()
+        )));
+    }
+    Ok(())
+}
+
 /// 准备 `Engine.ini`：只读副本 → 备份原件 → 建链接。
 pub fn prepare_engine_config(
     session: &mut DeploymentSession<'_>,
@@ -92,6 +116,11 @@ pub fn prepare_engine_config(
     spec: &EngineConfigSpec,
     dry_run: bool,
 ) -> Result<PrepareOutcome> {
+    let parent = spec
+        .engine_path
+        .parent()
+        .ok_or_else(|| Error::invalid("缺少游戏配置目录。"))?;
+    validate_config_directory(parent)?;
     if dry_run {
         return Ok(PrepareOutcome::default());
     }
@@ -151,16 +180,17 @@ pub fn prepare_engine_config(
     let source_text = read_source_text(&spec.source_path)?;
     let mut outcome = PrepareOutcome::default();
 
-    // 真实游戏可能还没跑过一次，`Saved\Config\Windows` 不存在；先补目录再建链接。
-    if let Some(parent) = spec.engine_path.parent() {
-        if !parent.is_dir() {
-            std::fs::create_dir_all(parent).map_err(|error| Error::io(parent, error))?;
-        }
-    }
-
     // 1) 只读运行时副本
-    let runtime_index =
-        session.start_operation(OperationKind::Runtime, path_text(&spec.runtime_path)?)?;
+    let runtime_index = session.start_intent(Operation::new(
+        OperationKind::Runtime,
+        path_text(&spec.runtime_path)?,
+        OperationState::Intent,
+    ))?;
+    // 首次运行时配置目录可能不存在。先持久化意图，再创建目录并复核父路径。
+    if !parent.is_dir() {
+        std::fs::create_dir_all(parent).map_err(|error| Error::io(parent, error))?;
+    }
+    crate::journal_store::assert_ordinary_parents(&spec.engine_path)?;
     let bytes = runtime_copy_bytes(&spec.marker, &source_text);
     let mut file = session.create_temporary(runtime_index, &spec.runtime_path)?;
     std::io::Write::write_all(&mut file, &bytes)

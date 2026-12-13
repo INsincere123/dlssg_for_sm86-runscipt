@@ -350,9 +350,8 @@ impl SettingsForm {
             return Err("该档案关闭了 Engine.ini 部署，画质设置无法应用。".to_owned());
         }
         let directory = PathBuf::from(self.config_directory.trim());
-        if !directory.is_absolute() || !directory.is_dir() {
-            return Err("请选择这个游戏实际读取 Engine.ini 的现有配置目录。".to_owned());
-        }
+        launcher_core::engine_config::validate_config_directory(&directory)
+            .map_err(|error| error.to_string())?;
         Ok(directory)
     }
 
@@ -1162,8 +1161,13 @@ mod tests {
         );
         assert_eq!(profile, original);
         form.config_directory = root.join("GameConfig").display().to_string();
+        form.apply_to_profile(&mut profile, &root)
+            .expect("允许首次保存配置目录");
+        assert!(
+            !Path::new(&form.config_directory).exists(),
+            "保存设置不能创建游戏目录"
+        );
         std::fs::create_dir(&form.config_directory).unwrap();
-        form.apply_to_profile(&mut profile, &root).expect("保存");
         assert_eq!(profile.quality_tier, "Tier1");
         let expected = tier.join("Engine.ini").to_string_lossy().into_owned();
         assert_eq!(profile.config_source.as_deref(), Some(expected.as_str()));

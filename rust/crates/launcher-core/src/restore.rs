@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
-use crate::journal::{Operation, OperationKind, OperationState, Phase, is_valid_session};
+use crate::journal::{Journal, Operation, OperationKind, OperationState, is_valid_session};
 use crate::journal_store::DeploymentSession;
 use crate::ops::{LinkKind, SymlinkOps};
 
@@ -36,6 +36,7 @@ pub struct RestoreOutcome {
     pub restored: Vec<PathBuf>,
     pub archived: Vec<(PathBuf, PathBuf)>,
     pub conflicts: Vec<String>,
+    pub warnings: Vec<String>,
     pub plan: Vec<String>,
 }
 
@@ -59,39 +60,30 @@ pub fn restore(
     ensure_stopped: &ProcessGate<'_>,
     allowed_links: &[(PathBuf, PathBuf)],
 ) -> Result<RestoreOutcome> {
-    validate_recovery(session.journal(), session.path(), allowed_links)?;
-    let mut outcome = RestoreOutcome::default();
-
-    if !options.preview {
-        ensure_stopped(options.automatic)?;
-        session.set_phase(Phase::Recovering)?;
-        if !options.engine_only {
-            import_reused_links(session)?;
-        }
+    if options.preview {
+        return preview_recovery(
+            session.journal(),
+            session.path(),
+            allowed_links,
+            options.engine_only,
+        );
     }
-
-    let order = session.journal().restore_order_indices();
-    for index in order {
+    let backup =
+        validation::checked_backup_intent(session.journal(), session.path(), allowed_links)?;
+    ensure_stopped(options.automatic)?;
+    let mut outcome = RestoreOutcome::default();
+    let extra = if options.engine_only {
+        Vec::new()
+    } else {
+        additional_operations(session.journal(), allowed_links, &mut outcome)?
+    };
+    session.begin_recovery(backup)?;
+    for op in extra {
+        let index = session.start_intent(op)?;
+        session.complete_operation(index)?;
+    }
+    for index in pending_indices(session.journal(), options.engine_only) {
         let operation = session.journal().operations[index].clone();
-        if operation.state == OperationState::Restored {
-            continue;
-        }
-        if options.engine_only
-            && !matches!(
-                operation.kind,
-                OperationKind::Backup | OperationKind::Runtime | OperationKind::EngineLink
-            )
-        {
-            continue;
-        }
-        if options.preview {
-            outcome.plan.push(format!(
-                "Recovery: {} {}",
-                operation.kind.as_str(),
-                operation.path
-            ));
-            continue;
-        }
         match restore_one(session, ops, index, &operation) {
             Ok(action) => {
                 match action {
@@ -137,7 +129,11 @@ fn restore_one(
         OperationKind::EngineLink => restore_engine_link(session, ops, operation, &session_id),
         OperationKind::Backup => restore_backup(ops, operation),
         OperationKind::Runtime => remove_temporary(operation, true),
-        OperationKind::Diagnostic | OperationKind::Storage => remove_temporary(operation, false),
+        OperationKind::Storage => {
+            crate::journal_store::assert_ordinary_parents(Path::new(&operation.path))?;
+            remove_temporary(operation, false)
+        }
+        OperationKind::Diagnostic => remove_temporary(operation, false),
         OperationKind::Link => remove_link(ops, operation),
         OperationKind::Directory => remove_directory(operation),
     }
@@ -380,23 +376,99 @@ fn remove_directory(operation: &Operation) -> Result<Action> {
     Ok(Action::Restored)
 }
 
-// validate_recovery 已在首次写入之前核对全部 Reused 条目。
-fn import_reused_links(session: &mut DeploymentSession<'_>) -> Result<()> {
-    for link in session.journal().reused.clone() {
-        let already = session.journal().operations.iter().any(|operation| {
-            operation.kind == OperationKind::Link
-                && same_path(Path::new(&operation.path), Path::new(&link.path)).unwrap_or(false)
-        });
-        if already {
+fn pending_indices(journal: &Journal, engine_only: bool) -> Vec<usize> {
+    let mut indices = journal.restore_order_indices();
+    indices.retain(|&index| {
+        let op = &journal.operations[index];
+        op.state != OperationState::Restored
+            && (!engine_only
+                || matches!(
+                    op.kind,
+                    OperationKind::Backup | OperationKind::Runtime | OperationKind::EngineLink
+                ))
+    });
+    indices
+}
+
+/// 与实际恢复共用认领规则和顺序。只在内存副本上补齐未登记项。
+pub fn preview_recovery(
+    journal: &Journal,
+    record: &Path,
+    allowed: &[(PathBuf, PathBuf)],
+    engine_only: bool,
+) -> Result<RestoreOutcome> {
+    validate_recovery(journal, record, allowed)?;
+    let mut preview = journal.clone();
+    let mut outcome = RestoreOutcome::default();
+    if !engine_only {
+        preview
+            .operations
+            .extend(additional_operations(journal, allowed, &mut outcome)?);
+    }
+    if !outcome.conflicts.is_empty() {
+        return Err(Error::invalid(outcome.conflicts.join("; ")));
+    }
+    for index in pending_indices(&preview, engine_only) {
+        let op = &preview.operations[index];
+        outcome
+            .plan
+            .push(format!("Recovery: {} {}", op.kind.as_str(), op.path));
+    }
+    Ok(outcome)
+}
+
+// 只对尚未登记的副本比对当前代理。已登记的操作始终沿用原路径和原哈希。
+fn additional_operations(
+    journal: &Journal,
+    allowed: &[(PathBuf, PathBuf)],
+    outcome: &mut RestoreOutcome,
+) -> Result<Vec<Operation>> {
+    use crate::resources::{ProxyChoice, StorageClaim, classify_storage};
+    let mut extra = Vec::new();
+    for link in &journal.reused {
+        if !journal.operations.iter().any(|op| {
+            op.kind == OperationKind::Link
+                && same_path(Path::new(&op.path), Path::new(&link.path)).unwrap_or(false)
+        }) {
+            extra.push(
+                Operation::new(OperationKind::Link, &link.path, OperationState::Intent)
+                    .with_target(&link.target),
+            );
+        }
+    }
+    if journal
+        .operations
+        .iter()
+        .any(|op| op.kind == OperationKind::Storage)
+    {
+        return Ok(extra);
+    }
+    let name = ProxyChoice::recorded(journal.proxy_name.as_deref())?.name();
+    let render = Path::new(&journal.render);
+    let proxy_path = render.join(name);
+    for (path, source) in allowed {
+        if !same_path(path, &proxy_path)? {
             continue;
         }
-        let index = session.start_intent(
-            Operation::new(OperationKind::Link, link.path, OperationState::Intent)
-                .with_target(link.target),
-        )?;
-        session.complete_operation(index)?;
+        let storage = render.join("_storage_").join(name);
+        match classify_storage(&storage, source) {
+            Err(error) => outcome.conflicts.push(error.to_string()),
+            Ok(StorageClaim::Owned(hash)) => extra.push(
+                Operation::new(
+                    OperationKind::Storage,
+                    storage.display().to_string(),
+                    OperationState::Intent,
+                )
+                .with_hash(hash),
+            ),
+            Ok(StorageClaim::Foreign(_)) => outcome
+                .warnings
+                .push(format!("无法确认归属，已保留：{}", storage.display())),
+            Ok(StorageClaim::Absent) => {}
+        }
+        break;
     }
-    Ok(())
+    Ok(extra)
 }
 
 fn exists(path: &Path) -> bool {

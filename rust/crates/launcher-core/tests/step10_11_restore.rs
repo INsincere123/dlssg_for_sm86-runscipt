@@ -908,3 +908,84 @@ fn old_temp_and_new_sibling_backups_are_valid_but_only_for_this_session() {
         );
     }
 }
+
+#[test]
+fn storage_is_claimed_only_on_full_restore_with_matching_bytes() {
+    for mode in ["automatic", "foreign", "recorded", "directory"] {
+        let scenario = Scenario::new(mode).with_links();
+        scenario.lay_down();
+        let path = scenario.render_file("_storage_/version.dll");
+        let mut j = scenario.journal();
+        if mode != "recorded" {
+            j.operations.retain(|op| op.kind != OperationKind::Storage);
+        }
+        if mode == "foreign" {
+            std::fs::write(&path, b"foreign").unwrap();
+        } else if mode == "recorded" {
+            std::fs::write(scenario.project.join("version.dll"), b"updated").unwrap();
+        } else if mode == "directory" {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+        }
+        let mutex = FakeMutexOps::new();
+        let mut session =
+            DeploymentSession::open(&mutex, &scenario.state, &scenario.render, j).unwrap();
+        let allowed = scenario.allowed_links();
+        if mode != "directory" {
+            restore(
+                &mut session,
+                &scenario.ops,
+                &RestoreOptions {
+                    engine_only: true,
+                    ..Default::default()
+                },
+                &gate_ok,
+                &allowed,
+            )
+            .unwrap();
+        }
+        assert!(path.exists());
+        let result = restore(
+            &mut session,
+            &scenario.ops,
+            &RestoreOptions {
+                automatic: true,
+                ..Default::default()
+            },
+            &|automatic| {
+                assert!(automatic);
+                Ok(())
+            },
+            &allowed,
+        );
+        if mode == "directory" {
+            assert!(result.is_err() && path.is_dir() && session.path().exists());
+            assert_eq!(
+                std::fs::read_to_string(scenario.render_file("Engine.ini")).unwrap(),
+                ORIGINAL
+            );
+            continue;
+        }
+        let outcome = result.unwrap();
+        if mode == "foreign" {
+            assert_eq!(std::fs::read(&path).unwrap(), b"foreign");
+            assert_eq!(outcome.warnings.len(), 1);
+            assert!(
+                session
+                    .journal()
+                    .operations_of(OperationKind::Storage)
+                    .is_empty()
+            );
+        } else {
+            assert!(!path.exists());
+            assert_eq!(
+                session
+                    .journal()
+                    .operations_of(OperationKind::Storage)
+                    .len(),
+                1
+            );
+        }
+        session.finish().unwrap();
+    }
+}

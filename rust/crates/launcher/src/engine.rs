@@ -407,12 +407,9 @@ pub fn preflight(plan: &RunPlan) -> Vec<String> {
         }
     }
     if !plan.engine_path.as_os_str().is_empty() {
-        let parent_ok = plan.engine_path.parent().map(Path::is_dir).unwrap_or(false);
-        if !parent_ok {
-            missing.push(format!(
-                "游戏配置目录不存在：{}",
-                plan.engine_path.display()
-            ));
+        let directory = plan.engine_path.parent().unwrap_or(Path::new(""));
+        if let Err(error) = launcher_core::engine_config::validate_config_directory(directory) {
+            missing.push(error.to_string());
         }
         if !plan.engine_source.is_file() {
             missing.push(format!(
@@ -847,14 +844,8 @@ pub fn restore_existing(
     let (path, journal) = journal_store::load_for_game(launcher_root, game_id)?
         .ok_or_else(|| Error::invalid(format!("没有找到部署记录：{game_id}（无需恢复）")))?;
     if dry_run {
-        validate_record(launcher_root, &path, &journal)?;
         let mut steps = vec![format!("恢复计划：{}", path.display())];
-        for index in journal.restore_order_indices() {
-            let op = &journal.operations[index];
-            if op.state != launcher_core::journal::OperationState::Restored {
-                steps.push(format!("{} {}", op.kind.as_str(), op.path));
-            }
-        }
+        steps.extend(recovery_preview(launcher_root, &path, &journal)?);
         return Ok(steps.join("\n"));
     }
     let processes = recorded_processes(&journal, profile)?;
@@ -886,6 +877,19 @@ fn validate_record(root: &Path, path: &Path, journal: &Journal) -> Result<()> {
     launcher_core::restore::validate_recovery(journal, path, &deployment.recovery_links())
 }
 
+fn recovery_preview(root: &Path, path: &Path, journal: &Journal) -> Result<Vec<String>> {
+    let (proxy, payload) = recovery_payload(root, journal)?;
+    let deployment = Deployment::new(&payload, Path::new(&journal.render), proxy);
+    let mut outcome = launcher_core::restore::preview_recovery(
+        journal,
+        path,
+        &deployment.recovery_links(),
+        false,
+    )?;
+    outcome.plan.extend(outcome.warnings);
+    Ok(outcome.plan)
+}
+
 fn restore_record(
     launcher_root: &Path,
     path: PathBuf,
@@ -904,9 +908,14 @@ fn restore_record(
     let deployment = Deployment::new(&resource_root, &render, proxy);
     let outcome = restore_deployment(state, &deployment, processes, false)?;
     Ok(format!(
-        "恢复完成：{} 步，记录已删除（{}）",
+        "恢复完成：{} 步，记录已删除（{}）{}",
         outcome.restored.len(),
-        path.display()
+        path.display(),
+        outcome
+            .warnings
+            .iter()
+            .map(|warning| format!("\n{warning}"))
+            .collect::<String>()
     ))
 }
 
@@ -1226,21 +1235,12 @@ pub fn execute(
     let deployment = resources::Deployment::new(&plan.resource_root, &plan.render_directory, proxy);
     let existing = journal_store::load_for_game(launcher_root, &plan.game_id)?;
     if let (true, Some((path, record))) = (options.dry_run, existing.as_ref()) {
-        use launcher_core::journal::OperationState;
-        validate_record(launcher_root, path, record)?;
         summary
             .steps
             .push(format!("restore-required:{}", path.display()));
-        for index in record.restore_order_indices() {
-            let operation = &record.operations[index];
-            if operation.state != OperationState::Restored {
-                summary.steps.push(format!(
-                    "Recovery: {} {}",
-                    operation.kind.as_str(),
-                    operation.path,
-                ));
-            }
-        }
+        summary
+            .steps
+            .extend(recovery_preview(launcher_root, path, record)?);
         summary.steps.push("dry-run:stop".to_owned());
         return Ok(summary);
     }
@@ -1679,6 +1679,10 @@ pub fn execute(
     } else {
         let outcome = restore_deployment(state, &deployment, &processes, true)?;
         summary.restored = outcome.is_complete();
+        for warning in &outcome.warnings {
+            note(&mut log, warning);
+            summary.steps.push(warning.clone());
+        }
         summary
             .steps
             .push(format!("restore:{}", outcome.restored.len()));
@@ -2137,6 +2141,72 @@ mod tests {
     }
 
     #[test]
+    fn storage_preview_and_manual_retry_follow_the_old_proxy_and_payload() {
+        use launcher_core::journal::{Operation, OperationKind, OperationState};
+        use launcher_core::journal_store;
+        let (_sandbox, game, root, paths) = fixture("storage-preview");
+        let profile = profile(&game);
+        let plan = plan(&profile, &paths).unwrap();
+        let mut j = recovery_record(&plan);
+        j.proxy_name = Some(r"alternatives\winmm.dll".to_owned());
+        let render = &plan.render_directory;
+        write(&root, "alternatives/winmm.dll", b"old");
+        write(&root, "bin/alternatives/winmm.dll", b"updated");
+        j.operations.push(
+            Operation::new(
+                OperationKind::Link,
+                render.join("winmm.dll").display().to_string(),
+                OperationState::Restored,
+            )
+            .with_target(root.join("alternatives/winmm.dll").display().to_string()),
+        );
+        write(render, "_storage_/winmm.dll", b"old");
+        write(render, "_storage_/version.dll", b"stub");
+        journal_store::save_atomic(&plan.journal_path, &j).unwrap();
+        let before = std::fs::read(&plan.journal_path).unwrap();
+        let preview = restore_existing(&root, &j.game_id, true, Some(&profile)).unwrap();
+        assert!(
+            preview.contains("storage ") && preview.contains("winmm.dll"),
+            "{preview}"
+        );
+        let run = execute(
+            &plan,
+            &root,
+            &RunOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+            |_| panic!(),
+        )
+        .unwrap();
+        assert!(
+            run.steps
+                .iter()
+                .any(|s| s.contains("storage ") && s.contains("winmm.dll"))
+        );
+        assert_eq!(std::fs::read(&plan.journal_path).unwrap(), before);
+        let storage = render.join("_storage_/winmm.dll");
+        assert!(storage.is_file());
+
+        // 无关残留阻止收尾，第二次恢复须复用原操作。
+        write(render, "dlssg_sm86.ini", b"unrelated");
+        restore_existing(&root, &j.game_id, false, Some(&profile)).unwrap_err();
+        let saved = journal_store::load(&plan.journal_path).unwrap().unwrap();
+        let entries = saved.operations_of(OperationKind::Storage);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].state, OperationState::Restored);
+        assert_eq!(entries[0].hash, launcher_core::path::sha256_upper(b"old"));
+        assert!(!storage.exists());
+        std::fs::remove_file(render.join("dlssg_sm86.ini")).unwrap();
+        restore_existing(&root, &j.game_id, false, Some(&profile)).unwrap();
+        assert!(!plan.journal_path.exists());
+        assert_eq!(
+            std::fs::read(render.join("_storage_/version.dll")).unwrap(),
+            b"stub"
+        );
+    }
+
+    #[test]
     fn rollback_reports_original_failure_and_verification_result() {
         use launcher_core::journal_store::DeploymentSession;
 
@@ -2156,7 +2226,11 @@ mod tests {
             .unwrap()
         };
 
-        let rolled_back = rollback_error(open(), &deployment, &processes, "启动游戏", original());
+        // 代理在运行期生成的同哈希副本，此前的记录并没有 storage 操作。
+        let session = open();
+        write(&plan.render_directory, "_storage_/version.dll", b"stub");
+        let rolled_back = rollback_error(session, &deployment, &processes, "启动游戏", original());
+        assert!(!deployment.storage_dll().exists());
         assert!(rolled_back.to_string().contains("测试启动失败"));
         assert!(rolled_back.to_string().contains("残留检查通过"));
         assert!(!plan.journal_path.exists());
@@ -2179,8 +2253,7 @@ mod tests {
         // 有 bin：负载根切到 bin
         std::fs::create_dir_all(root.join("bin")).expect("bin");
         assert_eq!(resource_root_of(&root), root.join("bin"));
-        // 游戏侧配置目录（preflight 会看它）
-        std::fs::create_dir_all(game.join(r"Project\Saved\Config\Windows")).expect("config dir");
+        // 游戏首次运行，配置目录尚未创建。
 
         // 把负载挪进 bin，plan 应该照样成立（并且用它去找代理）
         std::fs::rename(root.join("version.dll"), root.join("bin/version.dll")).expect("挪代理");
@@ -2202,6 +2275,26 @@ mod tests {
             preflight(&run_plan).is_empty(),
             "{:?}",
             preflight(&run_plan)
+        );
+
+        let config = run_plan.engine_path.parent().unwrap();
+        let preview = execute(
+            &run_plan,
+            &root,
+            &RunOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+            |_| panic!(),
+        )
+        .unwrap();
+        assert!(preview.engine_copy && preview.steps.iter().any(|s| s == "preflight:ok"));
+        assert!(!config.exists(), "预览不能创建配置目录");
+        write(&game, "Project/Saved/Config", b"occupied");
+        assert!(preflight(&run_plan).iter().any(|s| s.contains("配置目录")));
+        assert_eq!(
+            std::fs::read(game.join("Project/Saved/Config")).unwrap(),
+            b"occupied"
         );
 
         // 代理不在 bin 里时应报错并指出 bin

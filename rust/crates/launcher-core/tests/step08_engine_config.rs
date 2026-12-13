@@ -397,3 +397,131 @@ fn occupied_backup_or_runtime_is_never_overwritten() {
         assert_eq!(std::fs::read(&fixture.engine).unwrap(), ORIGINAL.as_bytes());
     }
 }
+
+#[test]
+fn journal_failure_stops_before_runtime_backup_or_link() {
+    let fixture = setup("write-failure");
+    std::fs::write(&fixture.engine, ORIGINAL).unwrap();
+    let mutex = FakeMutexOps::new();
+    let mut session =
+        DeploymentSession::open(&mutex, &fixture.state, &fixture.render, journal(&fixture))
+            .unwrap();
+    let ops = FakeSymlinkOps::new();
+    let saved = session.path().with_extension("saved");
+    std::fs::rename(session.path(), &saved).unwrap();
+    std::fs::create_dir(session.path()).unwrap();
+    let result = prepare_engine_config(
+        &mut session,
+        &ops,
+        &spec(&fixture, RuntimeMarker::Wuthering),
+        false,
+    );
+    assert!(result.is_err());
+    assert!(session.journal().operations.is_empty());
+    assert_eq!(std::fs::read(&fixture.engine).unwrap(), ORIGINAL.as_bytes());
+    assert!(!fixture.runtime.exists() && !fixture.backup.exists() && ops.count() == 0);
+    assert_eq!(load(&saved).unwrap().unwrap(), *session.journal());
+}
+
+#[test]
+fn interrupted_backup_is_recoverable_only_with_a_verified_original() {
+    use launcher_core::journal::Operation;
+    for case in [
+        "path-only",
+        "target-only",
+        "complete",
+        "changed",
+        "occupied",
+    ] {
+        let fixture = setup(case);
+        let ops = FakeSymlinkOps::new();
+        let mutex = FakeMutexOps::new();
+        std::fs::write(&fixture.engine, ORIGINAL).unwrap();
+        std::fs::write(&fixture.runtime, b"temporary").unwrap();
+        let mut j = journal(&fixture);
+        j.operations.push(Operation::new(
+            OperationKind::Runtime,
+            &j.runtime,
+            OperationState::Done,
+        ));
+        let mut op = Operation::new(OperationKind::Backup, &j.engine, OperationState::Intent);
+        if case == "target-only" || case == "complete" {
+            op.target.clone_from(&j.backup);
+        }
+        if case == "complete" {
+            op.hash = j.original_hash.clone().unwrap();
+        }
+        j.operations.push(op);
+        if case == "changed" {
+            std::fs::write(&fixture.engine, b"other").unwrap();
+        }
+        if case == "occupied" {
+            std::fs::write(&fixture.backup, b"unrelated").unwrap();
+        }
+        let path = journal_path(&fixture);
+        launcher_core::journal_store::save_atomic(&path, &j).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let mut s = DeploymentSession::resume(&mutex, path.clone(), j).unwrap();
+        let result = restore(&mut s, &ops, &RestoreOptions::default(), &|_| Ok(()), &[]);
+        if case == "changed" || case == "occupied" {
+            assert!(result.is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert!(fixture.runtime.is_file());
+        } else {
+            result.unwrap();
+            assert_eq!(std::fs::read(&fixture.engine).unwrap(), ORIGINAL.as_bytes());
+            assert!(!fixture.runtime.exists() && !fixture.backup.exists());
+            assert!(!s.journal().has_pending_operations());
+            s.finish().unwrap();
+        }
+    }
+}
+
+#[test]
+fn missing_config_tree_is_created_only_on_deploy_and_restores_absence() {
+    let mut fixture = setup("first-install");
+    let config = fixture.render.join("Saved/Config/Windows");
+    fixture.engine = config.join("Engine.ini");
+    fixture.runtime = config.join("Engine.fixture-runtime.ini");
+    fixture.backup = config.join("Engine.ini.before-fixture-link");
+    let ops = FakeSymlinkOps::new();
+    let mutex = FakeMutexOps::new();
+    let mut j = journal(&fixture);
+    j.original_existed = false;
+    j.original_hash = None;
+    let mut session = DeploymentSession::open(&mutex, &fixture.state, &fixture.render, j).unwrap();
+    let spec = spec(&fixture, RuntimeMarker::Wuthering);
+    prepare_engine_config(&mut session, &ops, &spec, true).unwrap();
+    assert!(!config.exists() && session.journal().operations.is_empty());
+    let outcome = prepare_engine_config(&mut session, &ops, &spec, false).unwrap();
+    assert!(config.is_dir() && outcome.link_created && !outcome.backup_moved);
+    assert!(fixture.runtime.metadata().unwrap().permissions().readonly());
+    std::fs::write(config.join("other.ini"), b"keep").unwrap();
+    restore(
+        &mut session,
+        &ops,
+        &RestoreOptions::default(),
+        &|_| Ok(()),
+        &[],
+    )
+    .unwrap();
+    assert!(!fixture.engine.exists() && !fixture.backup.exists() && !fixture.runtime.exists());
+    assert_eq!(ops.count(), 0);
+    assert_eq!(std::fs::read(config.join("other.ini")).unwrap(), b"keep");
+    session.finish().unwrap();
+}
+
+#[test]
+fn invalid_config_directories_are_rejected_without_creating_anything() {
+    let fixture = setup("bad-config");
+    for path in [
+        PathBuf::from("Saved/Windows"),
+        fixture.root.join("missing/../Config"),
+        fixture.source.join("child"),
+        fixture.root.join("Engine.ini"),
+    ] {
+        launcher_core::engine_config::validate_config_directory(&path).unwrap_err();
+    }
+    assert!(!fixture.root.join("missing").exists());
+    assert_eq!(std::fs::read(&fixture.source).unwrap(), SOURCE.as_bytes());
+}

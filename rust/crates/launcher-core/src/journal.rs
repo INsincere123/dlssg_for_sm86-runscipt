@@ -119,7 +119,36 @@ pub struct Operation {
     pub state: OperationState,
 }
 
+pub(crate) fn valid_hash(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 impl Operation {
+    /// 写入与恢复共用字段约束，禁止先落一个空目标再补路径或哈希。
+    pub(crate) fn validate_fields(&self) -> Result<()> {
+        use OperationKind as Kind;
+        let needs_target = matches!(self.kind, Kind::Backup | Kind::Link | Kind::EngineLink);
+        let needs_hash = matches!(self.kind, Kind::Backup | Kind::Diagnostic | Kind::Storage);
+        let valid_target = if needs_target {
+            Path::new(&self.target).is_absolute()
+        } else {
+            self.target.is_empty()
+        };
+        let hash_ok = if needs_hash {
+            valid_hash(&self.hash)
+        } else {
+            self.hash.is_empty()
+        };
+        if !Path::new(&self.path).is_absolute() || !valid_target || !hash_ok {
+            return Err(Error::invalid(format!(
+                "操作字段无效：{} {}",
+                self.kind.as_str(),
+                self.path
+            )));
+        }
+        Ok(())
+    }
+
     pub fn new(kind: OperationKind, path: impl Into<String>, state: OperationState) -> Self {
         Self {
             kind,

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use launcher_core::Error;
-use launcher_core::journal::{Journal, OperationKind, OperationState, Phase};
+use launcher_core::journal::{Journal, Operation, OperationKind, OperationState, Phase};
 use launcher_core::journal_store::{
     self, configuration_mutex_name, deployment_mutex_name, identity,
 };
@@ -124,11 +124,15 @@ fn session_persists_every_transition() {
     assert_eq!(reloaded.phase, Phase::Recovering);
 
     let index = session
-        .start_operation(OperationKind::EngineLink, r"D:\Games\Fixture\Engine.ini")
-        .expect("记录 intent");
-    session
-        .set_operation_target(index, r"D:\Temp\runtime.ini")
-        .expect("目标");
+        .start_intent(
+            Operation::new(
+                OperationKind::EngineLink,
+                r"D:\Games\Fixture\Engine.ini",
+                OperationState::Intent,
+            )
+            .with_target(r"D:\Temp\runtime.ini"),
+        )
+        .expect("完整记录 intent");
     let reloaded = journal_store::load(&path).expect("读").expect("存在");
     assert_eq!(reloaded.operations.len(), 1);
     assert_eq!(reloaded.operations[0].state, OperationState::Intent);
@@ -276,13 +280,24 @@ fn dlssg_only_session_refuses_engine_operations() {
         OperationKind::Runtime,
     ] {
         let error = session
-            .start_operation(kind, r"D:\Games\Fixture\Engine.ini")
+            .start_intent(Operation::new(
+                kind,
+                r"D:\Games\Fixture\Engine.ini",
+                OperationState::Intent,
+            ))
             .expect_err("DLSSG 模式应拒绝");
         assert!(error.to_string().contains("仅 DLSSG 模式"), "实际：{error}");
     }
     // 资源类操作仍然允许
     session
-        .start_operation(OperationKind::Link, r"D:\Games\Fixture\version.dll")
+        .start_intent(
+            Operation::new(
+                OperationKind::Link,
+                r"D:\Games\Fixture\version.dll",
+                OperationState::Intent,
+            )
+            .with_target(r"D:\Resources\version.dll"),
+        )
         .expect("允许");
     session.finish().expect("收尾");
     let _ = std::fs::remove_dir_all(&directory);
@@ -346,4 +361,36 @@ fn mutex_wait_is_zero_for_the_session() {
     }
     session.finish().expect("收尾");
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn missing_fields_never_reach_disk_and_valid_backup_is_complete_on_first_write() {
+    let root = scratch("whole-intent");
+    let ops = FakeMutexOps::new();
+    let mut j = fixture_journal("journal/01-new.json");
+    j.session = "0123456789abcdef0123456789abcdef".to_owned();
+    let mut s = journal_store::DeploymentSession::open(&ops, &root, &root, j).unwrap();
+    let before = std::fs::read(s.path()).unwrap();
+    let path = root.join("Engine.ini").display().to_string();
+    let target = root.join("backup.ini").display().to_string();
+    let backup =
+        Operation::new(OperationKind::Backup, &path, OperationState::Intent).with_target(&target);
+    for op in [
+        backup.clone(),
+        backup.clone().with_hash("bad"),
+        Operation::new(OperationKind::Link, &path, OperationState::Intent),
+        Operation::new(OperationKind::Storage, &path, OperationState::Intent),
+        Operation::new(OperationKind::Diagnostic, &path, OperationState::Intent),
+        Operation::new(OperationKind::Runtime, &path, OperationState::Done),
+    ] {
+        s.start_intent(op).unwrap_err();
+    }
+    assert_eq!(std::fs::read(s.path()).unwrap(), before);
+    assert!(s.journal().operations.is_empty());
+    let full = backup.with_hash(launcher_core::path::sha256_upper(b"original"));
+    s.start_intent(full.clone()).unwrap();
+    let saved = journal_store::load(s.path()).unwrap().unwrap();
+    assert_eq!(saved.operations, [full]);
+    s.finish().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
 }

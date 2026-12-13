@@ -2788,6 +2788,7 @@ impl LauncherApp {
             ui.label("游戏配置目录");
             if ui
                 .text_edit_singleline(&mut form.config_directory)
+                .on_hover_text("可填写尚未创建的完整目录路径。首次部署画质时会自动创建。")
                 .changed()
             {
                 form.dirty = true;

@@ -412,10 +412,11 @@ pub fn install_resources(
         if !path_exists(&deployment.resource_root())
             && ops.inspect(&deployment.resource_root())?.is_none()
         {
-            let index = session.start_operation(
+            let index = session.start_intent(Operation::new(
                 OperationKind::Directory,
                 path_text(&deployment.resource_root())?,
-            )?;
+                OperationState::Intent,
+            ))?;
             let root_path = deployment.resource_root();
             std::fs::create_dir(&root_path).map_err(|error| Error::io(&root_path, error))?;
             session.complete_operation(index)?;
@@ -669,11 +670,27 @@ pub enum StorageClaim {
 
 /// 按哈希认领 `_storage_\<proxy>`（PARITY C6）。
 pub fn claim_storage(deployment: &Deployment<'_>) -> Result<StorageClaim> {
-    let storage = deployment.storage_dll();
-    let Some(hash) = crate::path::file_hash_or_none(&storage)? else {
+    classify_storage(&deployment.storage_dll(), &deployment.proxy_target())
+}
+
+/// 不跟随目录联接或文件链接。只用受信资源规格中的代理源来认领旧副本。
+pub(crate) fn classify_storage(storage: &Path, proxy: &Path) -> Result<StorageClaim> {
+    crate::journal_store::assert_ordinary_parents(storage)?;
+    match std::fs::symlink_metadata(storage) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(StorageClaim::Absent),
+        Err(e) => return Err(Error::io(storage, e)),
+        Ok(meta) if !meta.is_file() || crate::journal_store::is_reparse(&meta) => {
+            return Err(Error::invalid(format!(
+                "storage 不是普通文件，已保留：{}",
+                storage.display()
+            )));
+        }
+        Ok(_) => {}
+    }
+    let Some(hash) = crate::path::file_hash_or_none(storage)? else {
         return Ok(StorageClaim::Absent);
     };
-    let project_hash = crate::path::file_hash_or_none(&deployment.proxy_target())?;
+    let project_hash = crate::path::file_hash_or_none(proxy)?;
     match project_hash {
         Some(project) if project == hash => Ok(StorageClaim::Owned(hash)),
         _ => Ok(StorageClaim::Foreign(hash)),

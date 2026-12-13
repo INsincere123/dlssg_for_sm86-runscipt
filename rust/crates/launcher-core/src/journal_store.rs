@@ -11,7 +11,7 @@
 //! 与现有实现的差异：原子替换用 `fs::rename`（Windows 上即 `MoveFileEx` +
 //! `MOVEFILE_REPLACE_EXISTING`），不复刻 `File.Replace` 的备用流处理（PARITY 未要求）。
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, Result};
@@ -22,6 +22,24 @@ use crate::path::PathContext;
 /// 记录相对路径：`.state/<gameId>/active.json`。
 pub fn state_relative_path(game_id: &str) -> PathBuf {
     Path::new(".state").join(game_id).join("active.json")
+}
+
+pub(crate) fn checked_path(value: &str) -> Result<&Path> {
+    let path = Path::new(value);
+    if !path.is_absolute()
+        || value.contains('\0')
+        || path.components().any(|part| match part {
+            Component::ParentDir => true,
+            Component::Normal(name) => {
+                let name = name.to_string_lossy();
+                name.contains(':') || name.ends_with(['.', ' '])
+            }
+            _ => false,
+        })
+    {
+        return Err(Error::invalid(format!("部署路径无效：{value}")));
+    }
+    Ok(path)
 }
 
 pub(crate) fn is_reparse(metadata: &std::fs::Metadata) -> bool {
@@ -283,18 +301,24 @@ impl<'a> DeploymentSession<'a> {
         self.persist()
     }
 
-    /// 记录一步操作的 `intent` 并立刻落盘，返回操作下标。
-    pub fn start_operation(
-        &mut self,
-        kind: OperationKind,
-        path: impl Into<String>,
-    ) -> Result<usize> {
-        self.start_intent(Operation::new(kind, path, OperationState::Intent))
+    /// 若有已验证的旧版末尾 backup intent，补齐字段和进入恢复阶段共用一次原子写。
+    pub(crate) fn begin_recovery(&mut self, backup: Option<Operation>) -> Result<()> {
+        if let Some(backup) = backup {
+            let last = self
+                .journal
+                .operations
+                .last_mut()
+                .ok_or_else(|| Error::invalid("缺少备份记录。"))?;
+            *last = backup;
+        }
+        self.set_phase(Phase::Recovering)
     }
 
     /// 首次持久化即带齐 Target 和 Hash，避免中断后只留下半条操作。
-    pub(crate) fn start_intent(&mut self, operation: Operation) -> Result<usize> {
-        debug_assert_eq!(operation.state, OperationState::Intent);
+    pub fn start_intent(&mut self, operation: Operation) -> Result<usize> {
+        if operation.state != OperationState::Intent {
+            return Err(Error::invalid("新增操作必须处于 intent 状态。"));
+        }
         if self.journal.is_dlssg_only()
             && matches!(
                 operation.kind,
@@ -303,20 +327,15 @@ impl<'a> DeploymentSession<'a> {
         {
             return Err(Error::invalid("仅 DLSSG 模式禁止画面配置操作。"));
         }
+        operation.validate_fields()?;
+        let index = self.journal.operations.len();
         self.journal.operations.push(operation);
-        let index = self.journal.operations.len() - 1;
-        self.persist()?;
+        if let Err(error) = self.persist() {
+            // 文件操作还未执行，回滚不能误认领这条未成功登记的路径。
+            self.journal.operations.pop();
+            return Err(error);
+        }
         Ok(index)
-    }
-
-    pub fn set_operation_target(&mut self, index: usize, target: impl Into<String>) -> Result<()> {
-        self.operation_mut(index)?.target = target.into();
-        self.persist()
-    }
-
-    pub fn set_operation_hash(&mut self, index: usize, hash: impl Into<String>) -> Result<()> {
-        self.operation_mut(index)?.hash = hash.into();
-        self.persist()
     }
 
     /// intent 已写入。若排他创建失败，回滚不得将原占用文件当成本次副本。
