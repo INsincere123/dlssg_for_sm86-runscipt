@@ -704,6 +704,7 @@ fn run_gui(arguments: &[String], host_pid: Option<u32>) -> Result<u8, Failure> {
                         running,
                     ),
                     engine_host: game.engine_host.clone(),
+                    deploy_only: game.deploy_only,
                     running,
                 });
             }

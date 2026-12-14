@@ -792,6 +792,176 @@ fn failed_direct_launch_waits_until_user_cancels_and_restores() {
 }
 
 #[test]
+fn deploy_only_skips_launch_entries_and_monitors_manual_games_or_cancellation() {
+    struct Child(std::process::Child);
+    impl Drop for Child {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _guard = SESSION_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    wait_for_free_session();
+    for mode in ["Direct", "Official", "Steam", "Override", "Cancel"] {
+        let (root, preferences) = engine_fixture(&format!("deploy-only-{mode}"));
+        let link_privilege = has_link_privilege(&root);
+        let render = root.join("game/Project/Binaries/Win64/Game-Win64-Shipping.exe");
+        std::fs::copy(binary(), &render).unwrap();
+        let launcher = root.join("game/FixtureLauncher.exe");
+        std::fs::copy(binary(), &launcher).unwrap();
+        let marker = root.join("automatic-launch.json");
+        let mut prefs = launcher_core::preferences::load(&preferences).unwrap();
+        let profile = &mut prefs.games[0];
+        profile.deploy_only = true;
+        profile.keep_deployment_on_exit = matches!(mode, "Official" | "Cancel");
+        profile.launch_arguments = Some(vec![
+            "--engine".into(),
+            "check".into(),
+            "--report".into(),
+            marker.display().to_string(),
+        ]);
+        match mode {
+            "Official" => profile.launch_executable = Some(launcher.display().to_string()),
+            "Steam" => {
+                profile.launch_mode = "Steam".into();
+                profile.launch_executable = Some(launcher.display().to_string());
+                profile.app_id = Some("42".into());
+            }
+            "Override" => {
+                // 无效 EXE：若误调用，日志中会留下自动启动失败，不能悄悄当作正常手动等待。
+                std::fs::write(&launcher, b"MZ").unwrap();
+                profile.launch_override = Some(launcher.display().to_string());
+            }
+            _ => {}
+        }
+        launcher_core::preferences::save(&preferences, &prefs).unwrap();
+        let report = root.join("run.json");
+        if !link_privilege {
+            let status = run(&[
+                "--engine",
+                "run",
+                "--game",
+                "fixture",
+                "--root",
+                root.to_str().unwrap(),
+                "--preferences",
+                preferences.to_str().unwrap(),
+                "--report",
+                report.to_str().unwrap(),
+            ]);
+            assert!(verified_permission_rollback(&root, &report, status));
+            assert!(!marker.exists());
+            std::fs::remove_dir_all(root).unwrap();
+            continue;
+        }
+        let request = "1234567890abcdef1234567890abcdef";
+        let mut engine = Child(
+            Command::new(binary())
+                .args(["--engine", "run", "--game", "fixture", "--root"])
+                .arg(&root)
+                .arg("--preferences")
+                .arg(&preferences)
+                .arg("--report")
+                .arg(&report)
+                .args(["--ui-request", request])
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if launcher_win::ipc::read_status(&root.join("logs/status.json")).is_some_and(|state| {
+                state.pid == engine.0.id()
+                    && state.phase == "waiting-manual"
+                    && state.message == "已部署，等待手动启动游戏"
+            }) && report.with_extension("accepted.json").exists()
+            {
+                break;
+            }
+            assert!(
+                engine.0.try_wait().unwrap().is_none(),
+                "{mode}: 引擎过早结束"
+            );
+            assert!(Instant::now() < deadline, "{mode}: 没有进入手动等待");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!marker.exists(), "不能自动启动：{mode}");
+        let accepted: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(report.with_extension("accepted.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            accepted["outcome"]["status"], "accepted-manual",
+            "{accepted}"
+        );
+        if mode == "Cancel" {
+            let (_, record) = launcher_core::journal_store::load_for_game(&root, "fixture")
+                .unwrap()
+                .unwrap();
+            assert!(launcher_win::activate::SessionCancellation::request(&record.session).unwrap());
+        } else {
+            let mut game = Child(
+                Command::new(&render)
+                    .args(["--engine", "check", "--sleep-ms", "2000"])
+                    .spawn()
+                    .unwrap(),
+            );
+            assert!(game.0.wait().unwrap().success());
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = engine.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "{mode}: 会话没有结束");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let text = std::fs::read_to_string(&report).unwrap();
+        assert!(status.success(), "{mode}: {text}");
+        // GUI 交接报告仍提供最终结果；详细执行记录位于日志。
+        assert!(text.contains("completed"), "{text}");
+        let log = std::fs::read_dir(root.join("logs"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "log"))
+            .map(|entry| std::fs::read_to_string(entry.path()).unwrap())
+            .collect::<String>();
+        assert!(
+            !log.contains("自动启动入口不可用") && !log.contains("官方启动入口不可用"),
+            "{mode}: {log}"
+        );
+        assert!(!marker.exists(), "{mode}");
+        let retained = mode == "Official";
+        assert_eq!(
+            root.join(".state/fixture/active.json").exists(),
+            retained,
+            "{mode}: {log}"
+        );
+        if retained {
+            assert!(
+                run(&[
+                    "--engine",
+                    "restore",
+                    "--game",
+                    "fixture",
+                    "--root",
+                    root.to_str().unwrap(),
+                    "--preferences",
+                    preferences.to_str().unwrap()
+                ])
+                .success()
+            );
+        }
+        assert_eq!(
+            std::fs::read(root.join("game/Project/Saved/Config/Windows/Engine.ini")).unwrap(),
+            b"original=\r\n"
+        );
+        drop(engine);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn second_session_is_refused_while_the_first_holds_the_lock() {
     let _guard = SESSION_LOCK
         .lock()

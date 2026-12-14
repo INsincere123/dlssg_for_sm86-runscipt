@@ -51,6 +51,7 @@ pub struct GameEntry {
     pub status: GameStatus,
     /// 引擎宿主声明：`none` / `UE4` / `UE5`。
     pub engine_host: String,
+    pub deploy_only: bool,
     /// 检测到该游戏的进程正在运行（渲染 EXE 或官方启动器）。
     ///
     /// 与 `status` 分开：手动启动的游戏也会是 `true`，此时状态可能仍是"未部署"。
@@ -58,6 +59,10 @@ pub struct GameEntry {
 }
 
 impl GameEntry {
+    pub fn launch_label(&self) -> &'static str {
+        if self.deploy_only { "部署" } else { "启动" }
+    }
+
     pub fn summary(&self) -> String {
         format!("{} · {}", self.name, self.status.text())
     }
@@ -193,6 +198,7 @@ mod tests {
             directory: PathBuf::from(format!(r"D:\Games\{name}")),
             status,
             engine_host: "UE5".to_owned(),
+            deploy_only: false,
             running: false,
         }
     }

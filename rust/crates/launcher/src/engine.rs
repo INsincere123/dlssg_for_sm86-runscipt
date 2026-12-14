@@ -104,6 +104,7 @@ pub struct RunPlan {
     /// 档案里声明的会话策略文本。
     pub session_policy: Option<String>,
     pub keep_deployment_on_exit: bool,
+    pub deploy_only: bool,
 }
 
 /// 平台相关的输入（真实路径来自注册表/环境变量，测试里注入假值）。
@@ -359,6 +360,7 @@ pub fn plan(profile: &GameProfile, paths: &PlatformPaths) -> Result<RunPlan> {
         launch_uri: launch.uri,
         session_policy: profile.session_policy.clone(),
         keep_deployment_on_exit: profile.keep_deployment_on_exit,
+        deploy_only: profile.deploy_only,
     })
 }
 
@@ -1053,9 +1055,10 @@ pub fn session_spec(plan: &RunPlan) -> Result<launcher_core::session::SessionSpe
         plan.session_policy.as_deref(),
     ))
     .with_game_executable(&plan.render_executable)?;
-    if !matches!(plan.game_id.as_str(), "wuthering" | "nte")
-        || plan.launch_mode.eq_ignore_ascii_case("Steam")
-        || plan.launch_mode.eq_ignore_ascii_case("Epic")
+    if !plan.deploy_only
+        && (!matches!(plan.game_id.as_str(), "wuthering" | "nte")
+            || plan.launch_mode.eq_ignore_ascii_case("Steam")
+            || plan.launch_mode.eq_ignore_ascii_case("Epic"))
     {
         spec.tuning.startup_timeout = std::time::Duration::from_secs(120);
     }
@@ -1135,6 +1138,7 @@ impl RunSummary {
 pub const MANUAL_START_PHASE: &str = "waiting-manual";
 pub const DIRECT_START_PHASE: &str = "waiting-direct";
 pub const MANUAL_START_MESSAGE: &str = "等待游戏启动，请从平时使用的入口打开游戏";
+pub const DEPLOY_ONLY_MESSAGE: &str = "已部署，等待手动启动游戏";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StartupFeedback {
@@ -1392,7 +1396,7 @@ pub fn execute(
     }
     // 目录在 Steam 库里却按 Direct 启动：这类游戏（Steamworks）被直接启动时常常让 Steam
     // 重启自己，部署会在真正在跑的进程出现之前就被恢复——日志上"部署完成"，游戏却没注入。
-    if !plan.launch_mode.eq_ignore_ascii_case("Steam") {
+    if !plan.deploy_only && !plan.launch_mode.eq_ignore_ascii_case("Steam") {
         if let Some(install) = launcher_core::steam::install_of_directory(&plan.game_directory) {
             note(
                 &mut log,
@@ -1409,7 +1413,7 @@ pub fn execute(
 
     // 有独立官方启动器时，按完整路径核对并复用。平台客户端在部署后调用。
     let mut official_launch_error = None;
-    if plan.launch_kind == LaunchKind::Official && !options.skip_launch {
+    if plan.launch_kind == LaunchKind::Official && !options.skip_launch && !plan.deploy_only {
         use launcher_core::ops::ProcessProbe;
         let launch: Result<()> = (|| {
             if cancellation.requested() {
@@ -1567,7 +1571,14 @@ pub fn execute(
             });
             if manual || before == StartupFeedback::Manual || direct_start.get() {
                 let (phase, message) = if manual {
-                    (MANUAL_START_PHASE, MANUAL_START_MESSAGE)
+                    (
+                        MANUAL_START_PHASE,
+                        if plan.deploy_only {
+                            DEPLOY_ONLY_MESSAGE
+                        } else {
+                            MANUAL_START_MESSAGE
+                        },
+                    )
                 } else {
                     ("running", "已核验游戏主进程")
                 };
@@ -1579,7 +1590,9 @@ pub fn execute(
         };
         let mut spec = spec;
         let mut initial = None;
-        let mut manual = plan.launch_kind == LaunchKind::Manual || official_launch_error.is_some();
+        let mut manual = plan.deploy_only
+            || plan.launch_kind == LaunchKind::Manual
+            || official_launch_error.is_some();
         if let Some(error) = official_launch_error {
             note(&mut log, &format!("官方启动入口不可用：{error}"));
         }
@@ -1628,7 +1641,9 @@ pub fn execute(
             }
         }
         if manual {
-            spec.tuning.startup_timeout = std::time::Duration::from_secs(120);
+            if !plan.deploy_only {
+                spec.tuning.startup_timeout = std::time::Duration::from_secs(120);
+            }
             summary.steps.push("launch:waiting-manual".to_owned());
             report_ready(true);
         } else if summary.launched && initial.is_none() {
@@ -1902,6 +1917,48 @@ mod tests {
         assert_eq!(retained.engine_runtime_path.parent(), Some(state.as_path()));
         assert_eq!(retained.backup_path.parent(), retained.engine_path.parent());
         assert!(!state.exists(), "规划时不能写入状态目录");
+    }
+
+    #[test]
+    fn deploy_only_waits_indefinitely_and_keeps_each_games_exit_policy() {
+        use launcher_core::session::{RunningSet, SessionMachine, SessionOutcome};
+        use std::time::{Duration, SystemTime};
+        let (_sandbox, game, _, paths) = fixture("deploy-only-timing");
+        for id in ["wuthering", "nte", "steam-42", "direct-fixture"] {
+            let mut profile = profile(&game);
+            profile.id = id.into();
+            profile.deploy_engine_ini = false;
+            let mut plan = plan(&profile, &paths).unwrap();
+            let ordinary = session_spec(&plan).unwrap();
+            plan.deploy_only = true;
+            let spec = session_spec(&plan).unwrap();
+            assert_eq!(ordinary.policy, spec.policy);
+            assert!(spec.tuning.startup_timeout.is_zero());
+            let start = SystemTime::UNIX_EPOCH;
+            let mut machine = SessionMachine::new(spec, start);
+            let running = |game_count| RunningSet {
+                game_count,
+                launcher_running: false,
+            };
+            assert_eq!(
+                machine.update(running(0), start + Duration::from_secs(3600)),
+                None
+            );
+            assert_eq!(
+                machine.update(running(1), start + Duration::from_secs(3601)),
+                None
+            );
+            let exit = machine.update(running(0), start + Duration::from_secs(3602));
+            if id == "wuthering" {
+                assert_eq!(exit, None);
+                assert_eq!(
+                    machine.update(running(0), start + Duration::from_secs(3612)),
+                    Some(SessionOutcome::GameExited { restarts: 0 })
+                );
+            } else {
+                assert_eq!(exit, Some(SessionOutcome::GameExited { restarts: 0 }));
+            }
+        }
     }
 
     #[test]

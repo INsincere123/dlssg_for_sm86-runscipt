@@ -99,6 +99,7 @@ pub struct SettingsForm {
     pub config_directory: String,
     pub deploy_engine_ini: bool,
     pub keep_deployment_on_exit: bool,
+    pub deploy_only: bool,
     pub wuthering_restart_grace_seconds: Option<u64>,
     /// 最近一次校验失败的原因；`None` 表示无错。
     pub error: Option<String>,
@@ -125,6 +126,7 @@ impl SettingsForm {
             config_directory: String::new(),
             deploy_engine_ini: true,
             keep_deployment_on_exit: false,
+            deploy_only: false,
             wuthering_restart_grace_seconds: None,
             error: None,
             dirty: false,
@@ -151,6 +153,7 @@ impl SettingsForm {
         form.config_directory = profile.config_dir.clone().unwrap_or_default();
         form.deploy_engine_ini = profile.deploy_engine_ini;
         form.keep_deployment_on_exit = profile.keep_deployment_on_exit;
+        form.deploy_only = profile.deploy_only;
         form.wuthering_restart_grace_seconds = wuthering_restart_grace_seconds(profile);
         form.custom_ini_path = profile
             .config_source
@@ -448,6 +451,7 @@ impl SettingsForm {
         let render_changed = draft.render_executable != original.render_executable;
         let launch_changed = draft.launch_override != original.launch_override;
         let recovery_changed = self.keep_deployment_on_exit != original.keep_deployment_on_exit;
+        let deploy_only_changed = self.deploy_only != original.deploy_only;
         let restart_grace = self.changed_wuthering_restart_grace()?;
         let engine_changed = draft.engine_host != original.engine_host || render_changed;
         let quality_changed = self.quality_tier
@@ -462,6 +466,7 @@ impl SettingsForm {
             || render_changed
             || launch_changed
             || recovery_changed
+            || deploy_only_changed
             || restart_grace.is_some()
             || engine_changed
             || quality_changed
@@ -495,6 +500,9 @@ impl SettingsForm {
         }
         if recovery_changed {
             updated.keep_deployment_on_exit = self.keep_deployment_on_exit;
+        }
+        if deploy_only_changed {
+            updated.deploy_only = self.deploy_only;
         }
         if let Some(seconds) = restart_grace {
             updated.session_policy = Some(format!("hot-restart:{seconds}"));
@@ -1093,6 +1101,26 @@ mod tests {
         let reopened = serde_json::from_str(&saved).unwrap();
         let reopened = SettingsForm::from_profile(SettingsView::Advanced, &reopened, None);
         assert!(reopened.keep_deployment_on_exit);
+    }
+
+    #[test]
+    fn deploy_only_round_trips_and_cannot_bypass_configuration_lock() {
+        let mut profile: GameProfile =
+            serde_json::from_str(r#"{"id":"fixture","name":"夹具"}"#).unwrap();
+        let mut form = SettingsForm::from_profile(SettingsView::Advanced, &profile, None);
+        assert!(!form.deploy_only);
+        form.deploy_only = true;
+        assert!(!profile.deploy_only, "草稿不能修改原档案");
+        form.proxy_lock = Some("请先恢复原状".into());
+        assert!(form.apply_to_profile(&mut profile, Path::new(".")).is_err());
+        assert!(!profile.deploy_only);
+        form.proxy_lock = None;
+        form.apply_to_profile(&mut profile, Path::new(".")).unwrap();
+        let reopened: GameProfile =
+            serde_json::from_str(&serde_json::to_string(&profile).unwrap()).unwrap();
+        let reopened = SettingsForm::from_profile(SettingsView::Advanced, &reopened, None);
+        assert!(reopened.deploy_only);
+        assert!(!reopened.keep_deployment_on_exit);
     }
 
     #[test]

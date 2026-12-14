@@ -77,6 +77,16 @@ struct Popup {
     detail: String,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Dialog {
+    About,
+    Remove,
+    Gpu,
+    Scan,
+    Add,
+    Settings,
+}
+
 struct DetectionTarget {
     id: String,
     directory: PathBuf,
@@ -141,6 +151,7 @@ pub struct LauncherApp {
     handoff_popups: std::collections::VecDeque<Popup>,
     /// 结果弹窗（有值时显示，用户点「确定」才消失）。
     popup: Option<Popup>,
+    popup_focused: bool,
     /// 上次刷新行状态的时刻。
     last_refresh: Option<Instant>,
     process_tracker: launcher_win::WinProcessTracker,
@@ -255,6 +266,7 @@ impl LauncherApp {
             pending: Vec::new(),
             handoff_popups: std::collections::VecDeque::new(),
             popup: None,
+            popup_focused: false,
             last_refresh: None,
             process_tracker: launcher_win::WinProcessTracker::default(),
             detect_job: None,
@@ -560,8 +572,12 @@ impl LauncherApp {
                                 && !self.view.session_running()
                                 && allow_run;
                             if ui
-                                .add_enabled(can_launch, egui::Button::new("启动"))
-                                .on_hover_text("部署资源并启动（二游会先拉起官方启动器）")
+                                .add_enabled(can_launch, egui::Button::new(entry.launch_label()))
+                                .on_hover_text(if entry.deploy_only {
+                                    "部署资源并持续等待手动启动游戏，不调用启动入口"
+                                } else {
+                                    "部署资源并启动（二游会先拉起官方启动器）"
+                                })
                                 .on_disabled_hover_text(if !self.pending.is_empty() {
                                     "正在处理前一次引擎请求"
                                 } else if self.view.session_running() {
@@ -663,7 +679,16 @@ impl LauncherApp {
                         });
                     });
                     if manual_game == Some(id.as_str()) {
-                        ui.label(egui::RichText::new("请从平时使用的入口打开游戏").small());
+                        ui.label(
+                            egui::RichText::new(
+                                waiting
+                                    .as_ref()
+                                    .map_or("请从平时使用的入口打开游戏", |status| {
+                                        status.message.as_str()
+                                    }),
+                            )
+                            .small(),
+                        );
                     }
                     ui.separator();
                 }
@@ -694,6 +719,7 @@ impl LauncherApp {
         let info = crate::about::AboutInfo::collect(&self.root, self.preferences_path.clone());
         let mut open = true;
         egui::Window::new("关于")
+            .id(egui::Id::unique("关于"))
             .open(&mut open)
             .default_width(520.0)
             .resizable(false)
@@ -755,6 +781,7 @@ impl LauncherApp {
             directory: profile.directory.clone(),
             status,
             engine_host: profile.engine_host.clone(),
+            deploy_only: profile.deploy_only,
             running,
         });
         self.view.select_by_id(&profile.id);
@@ -803,6 +830,7 @@ impl LauncherApp {
         let mut confirmed = false;
         let mut cancelled = false;
         egui::Window::new("移除游戏")
+            .id(egui::Id::unique("移除游戏"))
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
@@ -862,47 +890,188 @@ impl LauncherApp {
         }
         Ok(())
     }
-    /// 结果弹窗（启动失败 / 恢复 / 结束并恢复共用）：点「确定」才消失。
+    fn draw_interface(&mut self, root: &mut egui::Ui) {
+        self.dialog_shortcuts(root.ctx());
+        self.draw_scan_report(root);
+        self.draw_remove_confirm(root);
+        self.draw_popup(root);
+        self.draw(root);
+    }
+
+    /// 只把 Esc 交给最上层窗口；关闭动作与窗口自己的取消按钮一致。
+    fn dialog_shortcuts(&mut self, ctx: &egui::Context) {
+        // 不让长按跳过后续结果，或连续关闭多个窗口。
+        ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        repeat: true,
+                        ..
+                    }
+                ) && !(self.popup.is_some()
+                    && matches!(
+                        event,
+                        egui::Event::Key {
+                            key: egui::Key::Space | egui::Key::Enter,
+                            repeat: true,
+                            ..
+                        }
+                    ))
+            });
+        });
+        // 下拉菜单先处理自己的 Esc，不关闭所属的编辑窗口。
+        if self.popup.is_none() && egui::Popup::is_any_open(ctx) {
+            return;
+        }
+        let candidates = [
+            (Dialog::About, self.show_about, egui::Id::unique("关于")),
+            (
+                Dialog::Remove,
+                self.remove_pending.is_some(),
+                egui::Id::unique("移除游戏"),
+            ),
+            (
+                Dialog::Gpu,
+                self.gpu.is_some(),
+                egui::Id::unique("切换显卡名称"),
+            ),
+            (
+                Dialog::Scan,
+                self.scan_report.is_some() && self.add_game.is_none(),
+                egui::Id::unique("已发现的游戏"),
+            ),
+            (
+                Dialog::Add,
+                self.add_game.is_some(),
+                egui::Id::unique("添加游戏"),
+            ),
+            (
+                Dialog::Settings,
+                self.settings.is_some(),
+                egui::Id::unique((
+                    "game-settings",
+                    self.settings
+                        .as_ref()
+                        .map(|form| form.game_id.as_str())
+                        .unwrap_or_default(),
+                )),
+            ),
+        ];
+        let top = ctx.memory(|memory| {
+            memory
+                .layer_ids()
+                .filter_map(|layer| {
+                    candidates
+                        .iter()
+                        .find(|(_, active, id)| {
+                            *active && layer.order == egui::Order::Middle && layer.id == *id
+                        })
+                        .map(|(dialog, _, _)| *dialog)
+                })
+                .last()
+        });
+        if (self.popup.is_none() && top.is_none())
+            || !ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            return;
+        }
+        if self.popup.is_some() {
+            self.popup = None;
+            self.popup_focused = false;
+            return;
+        }
+        match top {
+            Some(Dialog::About) => self.show_about = false,
+            Some(Dialog::Remove) => self.remove_pending = None,
+            Some(Dialog::Settings) => {
+                self.settings = None;
+                self.draft_detection = None;
+            }
+            Some(Dialog::Add) => {
+                self.cancel_scan();
+                self.add_game = None;
+            }
+            Some(Dialog::Scan) => {
+                if self.scan_job.is_some() {
+                    self.cancel_scan();
+                    self.view.notice = "已取消扫描。".to_owned();
+                }
+                self.scan_report = None;
+            }
+            Some(Dialog::Gpu) => {
+                if let Some(panel) = &mut self.gpu {
+                    if panel.busy {
+                        return;
+                    }
+                    if panel.confirm_restart {
+                        panel.confirm_restart = false;
+                        return;
+                    }
+                }
+                self.gpu = None;
+                self.gpu_busy_since = None;
+            }
+            None => {}
+        }
+    }
+
+    /// 结果弹窗：首次打开聚焦确定，之后由用户正常切换焦点。
     fn draw_popup(&mut self, root: &mut egui::Ui) {
         let Some(popup) = self.popup.clone() else {
+            self.popup_focused = false;
             return;
         };
         let ok = popup.ok;
         let mut close = false;
         let mut open_logs = false;
-        // 用 Area + 居中卡片，而不是 Window::anchor：后者按首帧尺寸猜位置，会偏到角落。
-        egui::Area::new(egui::Id::unique("restore-result-card"))
-            .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        egui::Modal::new(egui::Id::unique("restore-result-card"))
+            .frame(egui::Frame::popup(root.style()).inner_margin(egui::Margin::same(14)))
             .show(root.ctx(), |ui| {
-                egui::Frame::popup(ui.style())
-                    .inner_margin(egui::Margin::same(14))
-                    .show(ui, |ui| {
-                        ui.set_width(420.0);
-                        let color = if ok {
-                            egui::Color32::from_rgb(0x3D, 0x9A, 0x5F)
-                        } else {
-                            egui::Color32::from_rgb(0xD0, 0x4A, 0x4A)
-                        };
-                        ui.label(
-                            egui::RichText::new(&popup.title)
-                                .color(color)
-                                .size(18.0)
-                                .strong(),
-                        );
-                        ui.separator();
-                        ui.label(&popup.detail);
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            if ui.button("确定").clicked() {
-                                close = true;
-                            }
-                            if !ok && ui.button("打开日志").clicked() {
-                                open_logs = true;
-                            }
-                        });
-                    });
+                ui.set_width(420.0);
+                let color = if ok {
+                    egui::Color32::from_rgb(0x3D, 0x9A, 0x5F)
+                } else {
+                    egui::Color32::from_rgb(0xD0, 0x4A, 0x4A)
+                };
+                ui.label(
+                    egui::RichText::new(&popup.title)
+                        .color(color)
+                        .size(18.0)
+                        .strong(),
+                );
+                ui.separator();
+                ui.label(&popup.detail);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let confirm = ui.button("确定");
+                    if !self.popup_focused {
+                        confirm.request_focus();
+                        self.popup_focused = true;
+                    }
+                    if confirm.clicked() {
+                        close = true;
+                    }
+                    if !ok && ui.button("打开日志").clicked() {
+                        open_logs = true;
+                    }
+                });
             });
+        // 键盘点击只由结果卡片消费，不能流到下层输入框或按钮。
+        if close || open_logs {
+            root.ctx().input_mut(|input| {
+                input.events.retain(|event| {
+                    !matches!(
+                        event,
+                        egui::Event::Key {
+                            key: egui::Key::Space | egui::Key::Enter,
+                            ..
+                        }
+                    ) && !matches!(event, egui::Event::Text(text) if text == " ")
+                });
+            });
+        }
         if open_logs {
             let logs = crate::about::logs_directory(&self.root);
             let _ = std::fs::create_dir_all(&logs);
@@ -910,6 +1079,7 @@ impl LauncherApp {
         }
         if close {
             self.popup = None;
+            self.popup_focused = false;
         }
     }
     /// 切换显卡名称窗口：只改注册表里的显示名，写入交给提权子进程。
@@ -928,6 +1098,7 @@ impl LauncherApp {
         let mut refresh = false;
         let mut restart = false;
         egui::Window::new("切换显卡名称")
+            .id(egui::Id::unique("切换显卡名称"))
             .open(&mut open)
             .default_width(560.0)
             .resizable(false)
@@ -1454,6 +1625,7 @@ impl LauncherApp {
         let mut cancel = false;
         let mut pick = None;
         egui::Window::new("已发现的游戏")
+            .id(egui::Id::unique("已发现的游戏"))
             .open(&mut open)
             .default_width(620.0)
             .resizable(true)
@@ -1801,6 +1973,7 @@ impl LauncherApp {
             let running = crate::engine::is_game_running(profile, journal.as_ref(), &processes);
             if let Some(profile) = profile {
                 entry.engine_host.clone_from(&profile.engine_host);
+                entry.deploy_only = profile.deploy_only;
             }
             entry.status = crate::view_model::derive_status(
                 entry.directory.is_dir(),
@@ -1879,16 +2052,16 @@ impl LauncherApp {
                 }
                 Event::Accepted { auto_hide } => {
                     let owner = self.engine_owner();
-                    let manual = self.startup_waiting(owner.as_ref()).is_some_and(|status| {
+                    let manual = self.startup_waiting(owner.as_ref()).filter(|status| {
                         status.game_id == request.game
                             && status.phase == crate::engine::MANUAL_START_PHASE
                     });
-                    self.view.notice = if manual {
-                        format!("「{game}」{}", crate::engine::MANUAL_START_MESSAGE)
+                    self.view.notice = if let Some(status) = &manual {
+                        format!("「{game}」{}", status.message)
                     } else {
                         format!("引擎已接管「{game}」。")
                     };
-                    auto_park |= auto_hide && !manual;
+                    auto_park |= auto_hide && manual.is_none();
                 }
                 Event::Overdue => {
                     let waiting_for = if request.command == Command::Run {
@@ -1935,6 +2108,7 @@ impl LauncherApp {
         }
         if self.popup.is_none() {
             self.popup = self.handoff_popups.pop_front();
+            self.popup_focused = false;
         }
         auto_park
     }
@@ -1965,6 +2139,7 @@ impl LauncherApp {
             Some(InstalledGame::Builtin { .. })
         );
         egui::Window::new("添加游戏")
+            .id(egui::Id::unique("添加游戏"))
             .open(&mut open)
             .default_width(560.0)
             .resizable(true)
@@ -1980,7 +2155,7 @@ impl LauncherApp {
                             .add_enabled(
                                 !searching,
                                 egui::TextEdit::singleline(&mut state.directory)
-                                    .id_salt("add-game-directory")
+                                    .id(egui::Id::unique("add-game-directory"))
                                     .desired_width(360.0)
                                     .hint_text(r"D:\Games\BlackMythWukong"),
                             )
@@ -2170,6 +2345,9 @@ impl LauncherApp {
     }
 
     fn draw_advanced(ui: &mut egui::Ui, form: &mut SettingsForm) {
+        form.dirty |= ui.checkbox(&mut form.deploy_only, "仅部署").changed();
+        ui.label("部署后持续等待你从原入口手动启动游戏，可随时点「中止并恢复」。退出后的恢复方式由下方选项控制。");
+        ui.separator();
         form.dirty |= ui
             .checkbox(&mut form.keep_deployment_on_exit, "游戏退出后保留部署")
             .changed();
@@ -3066,14 +3244,10 @@ impl eframe::App for LauncherApp {
     }
 
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.draw_scan_report(root);
-        self.draw_remove_confirm(root);
-        self.draw_popup(root);
-
         if self.first_frame_ms.is_none() {
             self.first_frame_ms = Some(self.started.elapsed().as_millis());
         }
-        self.draw(root);
+        self.draw_interface(root);
         if self.self_test.is_some() {
             // 即使窗口被遮挡或失焦，自检也需要再次调度。
             root.ctx()
@@ -3170,6 +3344,193 @@ mod tests {
             app.persist_profile(profile).unwrap();
         }
         (Fixture(root), app)
+    }
+
+    fn dialog_frame(app: &mut LauncherApp, ctx: &egui::Context, events: Vec<egui::Event>) {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 900.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| app.draw_interface(ui),
+        );
+        output.textures_delta.clear();
+    }
+
+    fn key(key: egui::Key, repeat: bool) -> Vec<egui::Event> {
+        [true, false]
+            .map(|pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .to_vec()
+    }
+
+    #[test]
+    fn result_dialog_focus_space_tab_and_escape_stay_in_the_top_dialog() {
+        let (_root, mut app) = fixture("dialog-shortcuts");
+        let ctx = egui::Context::default();
+        app.open_settings("a", SettingsView::Advanced);
+        app.settings.as_mut().unwrap().deploy_only = true;
+        app.settings.as_mut().unwrap().dirty = true;
+        app.popup = Some(Popup {
+            ok: false,
+            title: "结果".into(),
+            detail: "测试".into(),
+        });
+        for _ in 0..3 {
+            dialog_frame(&mut app, &ctx, vec![]);
+        }
+        let confirm = ctx.memory(|memory| memory.focused()).expect("默认聚焦确定");
+        dialog_frame(&mut app, &ctx, key(egui::Key::Tab, false));
+        let logs = ctx
+            .memory(|memory| memory.focused())
+            .expect("Tab 到打开日志");
+        assert_ne!(confirm, logs);
+        dialog_frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            ctx.memory(|memory| memory.focused()),
+            Some(logs),
+            "后续帧不抢焦点"
+        );
+        ctx.memory_mut(|memory| memory.request_focus(confirm));
+        dialog_frame(
+            &mut app,
+            &ctx,
+            key(egui::Key::Space, false).into_iter().take(1).collect(),
+        );
+        assert!(app.popup.is_none());
+        assert!(app.settings.is_some(), "空格不能保存下层配置");
+        assert!(!app.load_profile("a").unwrap().deploy_only);
+
+        // 下一条消息即使内容相同，也应重新聚焦；长按不能直接跳过它。
+        app.popup = Some(Popup {
+            ok: false,
+            title: "结果".into(),
+            detail: "测试".into(),
+        });
+        dialog_frame(&mut app, &ctx, key(egui::Key::Space, true));
+        assert!(app.popup.is_some());
+        dialog_frame(
+            &mut app,
+            &ctx,
+            key(egui::Key::Escape, false).into_iter().take(1).collect(),
+        );
+        assert!(app.popup.is_none());
+        assert!(app.settings.is_some());
+        dialog_frame(&mut app, &ctx, key(egui::Key::Escape, true));
+        assert!(app.settings.is_some());
+        dialog_frame(&mut app, &ctx, key(egui::Key::Escape, false));
+        assert!(app.settings.is_none());
+        assert!(!app.load_profile("a").unwrap().deploy_only, "Esc 放弃草稿");
+    }
+
+    #[test]
+    fn editing_space_is_text_and_escape_only_closes_the_front_window() {
+        let (_root, mut app) = fixture("editing-shortcuts");
+        let ctx = egui::Context::default();
+        app.add_game = Some(AddGameState::new());
+        for _ in 0..3 {
+            dialog_frame(&mut app, &ctx, vec![]);
+        }
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("add-game-directory")));
+        let mut events = key(egui::Key::Space, false);
+        events.push(egui::Event::Text(" ".into()));
+        dialog_frame(&mut app, &ctx, events);
+        assert_eq!(app.add_game.as_ref().unwrap().directory, " ");
+        app.show_about = true;
+        for _ in 0..3 {
+            dialog_frame(&mut app, &ctx, vec![]);
+        }
+        ctx.memory_mut(|memory| {
+            memory.areas_mut().move_to_top(egui::LayerId::new(
+                egui::Order::Middle,
+                egui::Id::unique("关于"),
+            ))
+        });
+        dialog_frame(&mut app, &ctx, vec![]);
+        dialog_frame(&mut app, &ctx, key(egui::Key::Escape, false));
+        assert!(!app.show_about);
+        assert!(app.add_game.is_some());
+        dialog_frame(&mut app, &ctx, key(egui::Key::Escape, false));
+        assert!(app.add_game.is_none());
+    }
+
+    #[test]
+    fn escape_cancels_remove_and_scan_and_preserves_gpu_write_protection() {
+        let (_root, mut app) = fixture("cancel-dialogs");
+        let ctx = egui::Context::default();
+        app.remove_pending = Some("a".into());
+        for _ in 0..3 {
+            dialog_frame(&mut app, &ctx, vec![]);
+        }
+        dialog_frame(&mut app, &ctx, key(egui::Key::Escape, false));
+        assert!(app.remove_pending.is_none());
+        assert!(app.load_profile("a").is_ok(), "Esc 不执行移除");
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        app.scan_report = Some(Catalog::default());
+        app.scan_job = Some(ScanJob {
+            cancelled: cancelled.clone(),
+            handle: std::thread::spawn(|| ScanOutput::Catalog(Catalog::default())),
+        });
+        for _ in 0..3 {
+            dialog_frame(&mut app, &ctx, vec![]);
+        }
+        dialog_frame(&mut app, &ctx, key(egui::Key::Escape, false));
+        assert!(cancelled.load(Ordering::Relaxed));
+        assert!(app.scan_job.is_none() && app.scan_report.is_none());
+
+        // 不读取设备、不写注册表，只构造一个正在写入的界面状态。
+        app.gpu = Some(crate::gpu::Panel {
+            target: "fixture".into(),
+            situation: Err("fixture".into()),
+            error: String::new(),
+            busy: true,
+            confirm_restart: false,
+            restart_sent: false,
+        });
+        for _ in 0..3 {
+            dialog_frame(&mut app, &ctx, vec![]);
+        }
+        dialog_frame(&mut app, &ctx, key(egui::Key::Escape, false));
+        assert!(app.gpu.as_ref().unwrap().busy);
+        app.gpu.as_mut().unwrap().busy = false;
+        app.gpu.as_mut().unwrap().confirm_restart = true;
+        dialog_frame(&mut app, &ctx, key(egui::Key::Escape, false));
+        assert!(!app.gpu.as_ref().unwrap().confirm_restart);
+        dialog_frame(&mut app, &ctx, key(egui::Key::Escape, false));
+        assert!(app.gpu.is_none());
+    }
+
+    #[test]
+    fn deploy_only_save_updates_only_its_game_and_cancel_keeps_preferences() {
+        let (_root, mut app) = fixture("deploy-only-settings");
+        app.open_settings("a", SettingsView::Advanced);
+        let mut form = app.settings.take().unwrap();
+        form.deploy_only = true;
+        assert!(app.save_settings(&mut form));
+        app.refresh_rows();
+        assert_eq!(app.view.games[0].launch_label(), "部署");
+        assert_eq!(app.view.games[1].launch_label(), "启动");
+        app.open_settings("a", SettingsView::Advanced);
+        assert!(app.settings.as_ref().unwrap().deploy_only);
+        app.settings.as_mut().unwrap().deploy_only = false;
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            dialog_frame(&mut app, &ctx, vec![]);
+        }
+        dialog_frame(&mut app, &ctx, key(egui::Key::Escape, false));
+        assert!(app.settings.is_none());
+        assert!(app.load_profile("a").unwrap().deploy_only);
+        assert!(!app.load_profile("b").unwrap().deploy_only);
     }
 
     #[test]

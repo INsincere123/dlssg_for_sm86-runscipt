@@ -70,6 +70,9 @@ pub struct GameProfile {
     /// 已核验的游戏会话结束后保留部署，供手动恢复。
     #[serde(default)]
     pub keep_deployment_on_exit: bool,
+    /// 仅部署并等待手动启动，不调用任何自动启动入口。
+    #[serde(default)]
+    pub deploy_only: bool,
     /// 渲染 EXE 相对游戏目录的路径（`Binaries\Win64\Game-Win64-Shipping.exe`）。
     #[serde(default)]
     pub render_executable: Option<String>,
@@ -120,6 +123,7 @@ impl GameProfile {
             deploy_engine_ini: true,
             session_policy: None,
             keep_deployment_on_exit: false,
+            deploy_only: false,
             render_executable: None,
             settings: None,
         }
@@ -297,6 +301,7 @@ mod tests {
         assert_eq!(game.engine_host, "none");
         assert_eq!(game.quality_tier, "Tier2");
         assert_eq!(game.proxy_index, 1);
+        assert!(!game.deploy_only);
         assert!(game.app_id.is_none(), "缺 app_id 用 None");
         assert!(
             game.render_executable.is_none(),
@@ -310,12 +315,14 @@ mod tests {
         let mut preferences = Preferences::default();
         let mut game = GameProfile::new("wuthering", "鸣潮", PathBuf::from(r"D:\Games\WuWa"));
         game.app_id = Some("4356430".to_owned());
+        game.deploy_only = true;
         game.render_executable =
             Some(r"Client\Binaries\Win64\Client-Win64-Shipping.exe".to_owned());
         preferences.upsert(game);
         save(&path, &preferences).expect("保存");
         let loaded = load(&path).expect("读取");
         assert_eq!(loaded.games[0].app_id.as_deref(), Some("4356430"));
+        assert!(loaded.games[0].deploy_only);
         assert_eq!(
             loaded.games[0].render_executable.as_deref(),
             Some(r"Client\Binaries\Win64\Client-Win64-Shipping.exe")
