@@ -720,6 +720,7 @@ impl LauncherApp {
         let mut open = true;
         egui::Window::new("关于")
             .id(egui::Id::unique("关于"))
+            .collapsible(false)
             .open(&mut open)
             .default_width(520.0)
             .resizable(false)
@@ -1099,6 +1100,7 @@ impl LauncherApp {
         let mut restart = false;
         egui::Window::new("切换显卡名称")
             .id(egui::Id::unique("切换显卡名称"))
+            .collapsible(false)
             .open(&mut open)
             .default_width(560.0)
             .resizable(false)
@@ -1626,6 +1628,7 @@ impl LauncherApp {
         let mut pick = None;
         egui::Window::new("已发现的游戏")
             .id(egui::Id::unique("已发现的游戏"))
+            .collapsible(false)
             .open(&mut open)
             .default_width(620.0)
             .resizable(true)
@@ -2140,6 +2143,7 @@ impl LauncherApp {
         );
         egui::Window::new("添加游戏")
             .id(egui::Id::unique("添加游戏"))
+            .collapsible(false)
             .open(&mut open)
             .default_width(560.0)
             .resizable(true)
@@ -2280,6 +2284,7 @@ impl LauncherApp {
         let title = format!("配置 · {}", self.game_name(&form.game_id));
         egui::Window::new(title)
             .id(egui::Id::unique(("game-settings", &form.game_id)))
+            .collapsible(false)
             .open(&mut open)
             .default_width(560.0)
             .default_height(420.0)
