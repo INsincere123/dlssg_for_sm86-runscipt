@@ -48,10 +48,12 @@ pub struct GameEntry {
     pub name: String,
     /// 游戏目录（空字符串表示尚未定位）。
     pub directory: PathBuf,
+    pub directory_key: String,
     pub status: GameStatus,
     /// 引擎宿主声明：`none` / `UE4` / `UE5`。
     pub engine_host: String,
     pub deploy_only: bool,
+    pub launch_only: bool,
     /// 检测到该游戏的进程正在运行（渲染 EXE 或官方启动器）。
     ///
     /// 与 `status` 分开：手动启动的游戏也会是 `true`，此时状态可能仍是"未部署"。
@@ -143,7 +145,7 @@ impl LauncherView {
         let Some(entry) = self.selected_game() else {
             return false;
         };
-        entry.status.can_launch() && !self.session_busy()
+        entry.status.can_launch() && !entry.running
     }
 
     /// 恢复按钮是否可用。
@@ -162,12 +164,12 @@ impl LauncherView {
             .unwrap_or(false)
     }
 
-    /// 是否有任意一行在跑（只用于禁用别的行的「启动」）。
+    #[cfg(test)]
     pub fn session_running(&self) -> bool {
         self.session_taken || self.games.iter().any(|entry| entry.running)
     }
 
-    /// 同一件事的别名，语义上强调"会话被占用"。
+    #[cfg(test)]
     pub fn session_busy(&self) -> bool {
         self.session_running()
     }
@@ -195,10 +197,12 @@ mod tests {
         GameEntry {
             id: id.to_owned(),
             name: name.to_owned(),
+            directory_key: id.to_owned(),
             directory: PathBuf::from(format!(r"D:\Games\{name}")),
             status,
             engine_host: "UE5".to_owned(),
             deploy_only: false,
+            launch_only: false,
             running: false,
         }
     }
@@ -224,18 +228,18 @@ mod tests {
     }
 
     #[test]
-    fn launch_requires_a_ready_selection_and_no_running_session() {
+    fn launch_requires_only_its_own_row_to_be_ready() {
         let mut view = LauncherView::new();
         view.upsert(entry("wuwa", "鸣潮", GameStatus::Ready));
         assert!(!view.can_launch(), "未选中时不可启动");
         view.select(0);
         assert!(view.can_launch());
 
-        // 另一个游戏在跑 → 全局禁用启动（但它的状态只属于它自己那一行）
+        // 另一个游戏在跑仍可启动（但它的状态只属于它自己那一行）
         view.upsert(entry("nte", "异环", GameStatus::SessionActive));
         view.games[1].running = true;
         assert!(view.session_running());
-        assert!(!view.can_launch());
+        assert!(view.can_launch());
         assert_eq!(
             view.games[0].status,
             GameStatus::Ready,
@@ -290,7 +294,7 @@ mod tests {
         assert_eq!(view.games[1].status, GameStatus::SessionActive);
         assert!(view.row_running(1));
         assert!(!view.row_running(0));
-        // 但全局会话被占用：别的行不能再启动
+        // 全局状态仍反映活跃会话
         assert!(view.session_busy());
         assert!(view.headline().contains("异环"), "{}", view.headline());
 

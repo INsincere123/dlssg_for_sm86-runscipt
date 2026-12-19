@@ -73,6 +73,8 @@ pub struct GameProfile {
     /// 仅部署并等待手动启动，不调用任何自动启动入口。
     #[serde(default)]
     pub deploy_only: bool,
+    #[serde(default)]
+    pub launch_only: bool,
     /// 渲染 EXE 相对游戏目录的路径（`Binaries\Win64\Game-Win64-Shipping.exe`）。
     #[serde(default)]
     pub render_executable: Option<String>,
@@ -124,6 +126,7 @@ impl GameProfile {
             session_policy: None,
             keep_deployment_on_exit: false,
             deploy_only: false,
+            launch_only: false,
             render_executable: None,
             settings: None,
         }

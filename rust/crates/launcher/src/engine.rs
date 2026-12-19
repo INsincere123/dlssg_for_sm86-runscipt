@@ -105,6 +105,7 @@ pub struct RunPlan {
     pub session_policy: Option<String>,
     pub keep_deployment_on_exit: bool,
     pub deploy_only: bool,
+    pub launch_only: bool,
 }
 
 /// 平台相关的输入（真实路径来自注册表/环境变量，测试里注入假值）。
@@ -208,6 +209,9 @@ fn journal_resource_root(
 
 /// 由偏好条目算出运行计划；任何前置条件不满足就报错，不做猜测。
 pub fn plan(profile: &GameProfile, paths: &PlatformPaths) -> Result<RunPlan> {
+    if profile.launch_only && profile.deploy_only {
+        return Err(Error::invalid("仅启动与仅部署不能同时开启"));
+    }
     if profile.directory.as_os_str().is_empty() {
         return Err(Error::invalid(format!(
             "游戏「{}」还没有填写目录。",
@@ -255,7 +259,8 @@ pub fn plan(profile: &GameProfile, paths: &PlatformPaths) -> Result<RunPlan> {
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let deploy_engine = profile.deploy_engine_ini
+    let deploy_engine = !profile.launch_only
+        && profile.deploy_engine_ini
         && engine_directory.is_some()
         && launcher_core::quality::EngineHost::confirmed(&profile.engine_host).is_some();
     let engine_source = match profile.config_source.as_deref() {
@@ -286,7 +291,7 @@ pub fn plan(profile: &GameProfile, paths: &PlatformPaths) -> Result<RunPlan> {
     // 代理 DLL 的**目标**必须存在：否则部署出悬空链接，任何导入该 DLL 的模块
     // （包括反作弊自己的 ACE-Base64.dll）都会以 126（模块找不到）加载失败。
     let proxy_target = resource_root.join(proxy.relative());
-    if !proxy_target.is_file() {
+    if !profile.launch_only && !proxy_target.is_file() {
         return Err(Error::invalid(format!(
             "代理 DLL 目标不存在：{}\n\
              运行根里需要 dlssg_sm86.ini、version.dll 与 alternatives\\（正式包放在 bin\\ 子目录，旧布局放根目录）。",
@@ -361,6 +366,7 @@ pub fn plan(profile: &GameProfile, paths: &PlatformPaths) -> Result<RunPlan> {
         session_policy: profile.session_policy.clone(),
         keep_deployment_on_exit: profile.keep_deployment_on_exit,
         deploy_only: profile.deploy_only,
+        launch_only: profile.launch_only,
     })
 }
 
@@ -368,6 +374,9 @@ pub fn plan(profile: &GameProfile, paths: &PlatformPaths) -> Result<RunPlan> {
 ///
 /// 只做存在性判断，不做修复；返回空表示可以部署。
 pub fn preflight(plan: &RunPlan) -> Vec<String> {
+    if plan.launch_only {
+        return Vec::new();
+    }
     let mut missing = Vec::new();
     if !plan.render_executable.is_file() {
         missing.push(format!(
@@ -765,7 +774,12 @@ pub fn stop(
     use launcher_core::{journal_store, ops::ProcessProbe};
     use launcher_win::activate::SessionCancellation;
 
-    let existing = journal_store::load_for_game(launcher_root, &profile.id)?;
+    let existing = if profile.launch_only {
+        SessionCancellation::request(&game_key(&profile.id))?;
+        None
+    } else {
+        journal_store::load_for_game(launcher_root, &profile.id)?
+    };
     let mut paths = match &existing {
         Some((path, journal)) => {
             validate_record(launcher_root, path, journal)?;
@@ -825,6 +839,8 @@ pub fn stop(
         };
         summary.message = format!("已结束 {} 个进程；{result}", summary.killed.len());
         summary.restored = true;
+    } else if profile.launch_only {
+        summary.message = format!("仅启动会话已结束，已结束 {} 个进程", summary.killed.len());
     } else {
         summary.message = format!("已结束 {} 个进程；没有未完成的部署", summary.killed.len());
     }
@@ -1147,8 +1163,31 @@ enum StartupFeedback {
     Accepted,
 }
 
-fn publish_startup_phase(root: &Path, game_id: &str, phase: &str, message: &str) {
+pub fn game_key(game: &str) -> String {
+    launcher_core::path::sha256_upper(game.as_bytes())[..32].to_ascii_lowercase()
+}
+
+pub fn game_mutex(game: &str) -> String {
+    format!("Global\\DlssgGame-{}", game_key(game))
+}
+
+pub fn directory_mutex(directory: &Path) -> String {
+    let path = directory
+        .canonicalize()
+        .unwrap_or_else(|_| directory.to_owned());
+    format!(
+        "Global\\DlssgDirectory-{}",
+        game_key(&path.to_string_lossy().to_lowercase())
+    )
+}
+
+pub fn game_status_path(root: &Path, game: &str) -> PathBuf {
+    crate::about::logs_directory(root).join(format!("status-{}.json", game_key(game)))
+}
+
+pub fn publish_startup_phase(root: &Path, game_id: &str, phase: &str, message: &str) {
     let status = launcher_win::ipc::StatusSnapshot::new(game_id, phase, message);
+    let _ = launcher_win::ipc::write_status(&game_status_path(root, game_id), &status);
     let path = crate::about::logs_directory(root).join("status.json");
     let _ = launcher_win::ipc::write_status(&path, &status);
 }
@@ -1200,6 +1239,56 @@ impl launcher_core::ops::ProcessProbe for StartupProbe<'_> {
     }
 }
 
+fn launch_official(
+    plan: &RunPlan,
+    options: &RunOptions,
+    cancellation: &launcher_win::activate::SessionCancellation,
+    summary: &mut RunSummary,
+) -> Result<Option<String>> {
+    // 有独立官方启动器时，按完整路径核对并复用。平台客户端在部署后调用。
+    let official_targets = ExecutableTargets::new(&plan.official_launchers)?;
+    let mut official_launch_error = None;
+    if plan.launch_kind == LaunchKind::Official && !options.skip_launch && !plan.deploy_only {
+        use launcher_core::ops::ProcessProbe;
+        let launch: Result<()> = (|| {
+            if cancellation.requested() {
+                return Ok(());
+            }
+            let entries = launcher_win::WinProcessProbe.list()?;
+            if official_targets.matching(&entries)?.is_empty() {
+                launcher_win::spawn_process(
+                    &plan.launch_executable,
+                    &plan.launch_arguments,
+                    Some(&plan.game_directory),
+                    false,
+                )?
+                .forget();
+                summary.steps.push(format!(
+                    "launcher:{}",
+                    process_name(&plan.launch_executable)
+                ));
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !cancellation.requested() && std::time::Instant::now() < deadline {
+                    let entries = launcher_win::WinProcessProbe.list()?;
+                    if !official_targets.matching(&entries)?.is_empty() {
+                        summary.steps.push("launcher:seen".to_owned());
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            } else {
+                summary.steps.push("launcher:reused".to_owned());
+            }
+            summary.launched = true;
+            Ok(())
+        })();
+        if let Err(error) = launch {
+            official_launch_error = Some(error.to_string());
+        }
+    }
+    Ok(official_launch_error)
+}
+
 /// 按计划执行（`dry_run` 只模拟，不落盘），随后恢复。
 pub fn execute(
     plan: &RunPlan,
@@ -1218,6 +1307,188 @@ pub fn execute(
         uri: plan.launch_uri.clone(),
         ..RunSummary::default()
     };
+    let note = |log: &mut Option<launcher_core::log::LauncherLog>, message: &str| {
+        if let Some(log) = log.as_mut() {
+            let _ = log.write(launcher_core::log::Level::Info, message);
+        }
+    };
+    let spec = session_spec(plan)?;
+    let monitor = |summary: &mut RunSummary,
+                   cancellation: &launcher_win::activate::SessionCancellation,
+                   official_launch_error: Option<String>,
+                   log: &mut Option<launcher_core::log::LauncherLog>|
+     -> Result<Option<launcher_core::session::SessionOutcome>> {
+        // 二游：官方启动器已经在部署前拉起（见上面的 "launcher:" 步骤），这里只等会话。
+        let mut session_outcome = None;
+        if options.skip_launch {
+            summary.steps.push("launch:skipped".to_owned());
+        } else {
+            let ready = std::cell::Cell::new(Some(on_accepted));
+            let feedback = std::cell::Cell::new(StartupFeedback::Pending);
+            let direct_start = std::cell::Cell::new(false);
+            let report_ready = |manual: bool| {
+                if cancellation.requested() {
+                    return;
+                }
+                let before = feedback.replace(if manual {
+                    StartupFeedback::Manual
+                } else {
+                    StartupFeedback::Accepted
+                });
+                if manual || before == StartupFeedback::Manual || direct_start.get() {
+                    let (phase, message) = if manual {
+                        (
+                            MANUAL_START_PHASE,
+                            if plan.deploy_only {
+                                DEPLOY_ONLY_MESSAGE
+                            } else {
+                                MANUAL_START_MESSAGE
+                            },
+                        )
+                    } else {
+                        ("running", "已核验游戏主进程")
+                    };
+                    publish_startup_phase(launcher_root, &plan.game_id, phase, message);
+                }
+                if let Some(accept) = ready.take() {
+                    accept(manual);
+                }
+            };
+            let mut spec = spec;
+            let mut initial = None;
+            let mut manual = plan.deploy_only
+                || plan.launch_kind == LaunchKind::Manual
+                || official_launch_error.is_some();
+            if let Some(error) = official_launch_error {
+                note(log, &format!("官方启动入口不可用：{error}"));
+            }
+            if !cancellation.requested() && !manual && plan.launch_kind != LaunchKind::Official {
+                let launched = if let Some(uri) = plan.launch_uri.as_deref() {
+                    launcher_win::open_target(uri).map(|()| None)
+                } else {
+                    let directory = if plan.launch_kind == LaunchKind::Override {
+                        plan.launch_executable
+                            .parent()
+                            .unwrap_or(&plan.game_directory)
+                    } else {
+                        &plan.game_directory
+                    };
+                    launcher_win::spawn_process(
+                        &plan.launch_executable,
+                        &plan.launch_arguments,
+                        Some(directory),
+                        false,
+                    )
+                    .map(Some)
+                };
+                match launched {
+                    Ok(child) => {
+                        summary.launched = true;
+                        summary.steps.push(if plan.launch_uri.is_some() {
+                            "launch:epic".to_owned()
+                        } else {
+                            format!("launch:{}", process_name(&plan.launch_executable))
+                        });
+                        if plan.launch_kind == LaunchKind::Direct {
+                            direct_start.set(true);
+                            publish_startup_phase(
+                                launcher_root,
+                                &plan.game_id,
+                                DIRECT_START_PHASE,
+                                "等待游戏主进程",
+                            );
+                            initial = child.map(|child| (child, std::time::Instant::now()));
+                        }
+                    }
+                    Err(error) => {
+                        note(log, &format!("自动启动入口不可用：{error}"));
+                        manual = true;
+                    }
+                }
+            }
+            if manual {
+                if !plan.deploy_only {
+                    spec.tuning.startup_timeout = std::time::Duration::from_secs(120);
+                }
+                summary.steps.push("launch:waiting-manual".to_owned());
+                report_ready(true);
+            } else if summary.launched && initial.is_none() {
+                report_ready(false);
+            }
+
+            let targets = spec.game_targets.as_ref().expect("运行计划包含渲染路径");
+            let tracker = launcher_win::WinProcessTracker::new(targets.clone());
+            let probe = StartupProbe {
+                tracker: &tracker,
+                targets,
+                initial: std::cell::RefCell::new(initial),
+                report_ready: &report_ready,
+                feedback: &feedback,
+            };
+            let mut machine = launcher_core::session::SessionMachine::new(
+                spec.clone(),
+                std::time::SystemTime::now(),
+            );
+            let outcome = launcher_core::session::run_session_until(
+                &mut machine,
+                &spec,
+                &probe,
+                &launcher_win::SystemClock,
+                &|duration| std::thread::sleep(duration),
+                &|| Ok(cancellation.requested()),
+            )
+            .map_err(|error| {
+                if plan.launch_only {
+                    Error::invalid(format!("会话监控失败：{error}"))
+                } else {
+                    Error::invalid(format!(
+                        "会话监控失败：{error}\n无法确认游戏已退出，部署记录仍在：{}",
+                        plan.journal_path.display()
+                    ))
+                }
+            })?;
+            note(log, &format!("会话结束：{outcome:?}"));
+            summary.steps.push(format!("session:{outcome:?}"));
+            session_outcome = Some(outcome);
+        }
+
+        Ok(session_outcome)
+    };
+    if plan.launch_only {
+        summary.proxy.clear();
+        summary.steps.push("launch-only".to_owned());
+        if options.dry_run || options.skip_launch {
+            return Ok(summary);
+        }
+        let name = launcher_core::journal_store::deployment_mutex_name(&plan.render_directory)?;
+        let _lease = launcher_win::acquire_named_session(&name, std::time::Duration::ZERO)?
+            .ok_or_else(|| Error::invalid("渲染目录正在使用中"))?;
+        ensure_processes_stopped(
+            &DeploymentProcesses {
+                render: plan.render_executable.clone(),
+                launchers: Vec::new(),
+            },
+            true,
+        )?;
+        let cancellation =
+            launcher_win::activate::SessionCancellation::create(&game_key(&plan.game_id))?;
+        publish_startup_phase(launcher_root, &plan.game_id, "starting", "正在启动游戏");
+        let error = launch_official(plan, options, &cancellation, &mut summary)?;
+        let mut log = launcher_core::log::LauncherLog::open(
+            launcher_root,
+            "engine",
+            std::time::SystemTime::now(),
+            std::process::id(),
+        )
+        .ok();
+        if matches!(
+            monitor(&mut summary, &cancellation, error, &mut log)?,
+            Some(launcher_core::session::SessionOutcome::StartupTimedOut)
+        ) {
+            return Err(Error::unavailable("120 秒内未检测到目标游戏。"));
+        }
+        return Ok(summary);
+    }
     // 预检放在最前面：一次把缺的东西全列出来。
     let missing = preflight(plan);
     if !missing.is_empty() && !options.dry_run {
@@ -1304,8 +1575,6 @@ pub fn execute(
         render: plan.render_executable.clone(),
         launchers: plan.official_launchers.clone(),
     };
-    let spec = session_spec(plan)?;
-    let official_targets = ExecutableTargets::new(&processes.launchers)?;
     // 先恢复上一轮，再按新配置记录磁盘初始状态。
     if let Some((path, journal)) = existing {
         let original = journal.processes.as_ref().unwrap_or(&processes).clone();
@@ -1372,17 +1641,13 @@ pub fn execute(
             Ok(())
         },
     )?;
+    publish_startup_phase(launcher_root, &plan.game_id, "deploying", "正在部署游戏");
     summary.steps.push("session:open".to_owned());
 
     // 日志：与现有实现同目录（`<根>\logs`）；写失败不影响主流程。
     let mut log =
         launcher_core::log::LauncherLog::open(launcher_root, "engine", now, std::process::id())
             .ok();
-    let note = |log: &mut Option<launcher_core::log::LauncherLog>, message: &str| {
-        if let Some(log) = log.as_mut() {
-            let _ = log.write(launcher_core::log::Level::Info, message);
-        }
-    };
     note(
         &mut log,
         &format!(
@@ -1411,46 +1676,7 @@ pub fn execute(
         }
     }
 
-    // 有独立官方启动器时，按完整路径核对并复用。平台客户端在部署后调用。
-    let mut official_launch_error = None;
-    if plan.launch_kind == LaunchKind::Official && !options.skip_launch && !plan.deploy_only {
-        use launcher_core::ops::ProcessProbe;
-        let launch: Result<()> = (|| {
-            if cancellation.requested() {
-                return Ok(());
-            }
-            let entries = launcher_win::WinProcessProbe.list()?;
-            if official_targets.matching(&entries)?.is_empty() {
-                launcher_win::spawn_process(
-                    &plan.launch_executable,
-                    &plan.launch_arguments,
-                    Some(&plan.game_directory),
-                    false,
-                )?
-                .forget();
-                summary.steps.push(format!(
-                    "launcher:{}",
-                    process_name(&plan.launch_executable)
-                ));
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                while !cancellation.requested() && std::time::Instant::now() < deadline {
-                    let entries = launcher_win::WinProcessProbe.list()?;
-                    if !official_targets.matching(&entries)?.is_empty() {
-                        summary.steps.push("launcher:seen".to_owned());
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                }
-            } else {
-                summary.steps.push("launcher:reused".to_owned());
-            }
-            summary.launched = true;
-            Ok(())
-        })();
-        if let Err(error) = launch {
-            official_launch_error = Some(error.to_string());
-        }
-    }
+    let official_launch_error = launch_official(plan, options, &cancellation, &mut summary)?;
     // 部署四步：任何一步失败都要尽力回滚，避免把游戏留在半部署状态。
     let mut deployment_stage = "部署代理链接";
     let deployed: Result<()> = (|| {
@@ -1550,137 +1776,9 @@ pub fn execute(
         ));
     }
 
-    // 5) 启动 + 会话等待
-    // 二游：官方启动器已经在部署前拉起（见上面的 "launcher:" 步骤），这里只等会话。
     use launcher_core::session::SessionOutcome;
-    let mut session_outcome = None;
-    if options.skip_launch {
-        summary.steps.push("launch:skipped".to_owned());
-    } else {
-        let ready = std::cell::Cell::new(Some(on_accepted));
-        let feedback = std::cell::Cell::new(StartupFeedback::Pending);
-        let direct_start = std::cell::Cell::new(false);
-        let report_ready = |manual: bool| {
-            if cancellation.requested() {
-                return;
-            }
-            let before = feedback.replace(if manual {
-                StartupFeedback::Manual
-            } else {
-                StartupFeedback::Accepted
-            });
-            if manual || before == StartupFeedback::Manual || direct_start.get() {
-                let (phase, message) = if manual {
-                    (
-                        MANUAL_START_PHASE,
-                        if plan.deploy_only {
-                            DEPLOY_ONLY_MESSAGE
-                        } else {
-                            MANUAL_START_MESSAGE
-                        },
-                    )
-                } else {
-                    ("running", "已核验游戏主进程")
-                };
-                publish_startup_phase(launcher_root, &plan.game_id, phase, message);
-            }
-            if let Some(accept) = ready.take() {
-                accept(manual);
-            }
-        };
-        let mut spec = spec;
-        let mut initial = None;
-        let mut manual = plan.deploy_only
-            || plan.launch_kind == LaunchKind::Manual
-            || official_launch_error.is_some();
-        if let Some(error) = official_launch_error {
-            note(&mut log, &format!("官方启动入口不可用：{error}"));
-        }
-        if !cancellation.requested() && !manual && plan.launch_kind != LaunchKind::Official {
-            let launched = if let Some(uri) = plan.launch_uri.as_deref() {
-                launcher_win::open_target(uri).map(|()| None)
-            } else {
-                let directory = if plan.launch_kind == LaunchKind::Override {
-                    plan.launch_executable
-                        .parent()
-                        .unwrap_or(&plan.game_directory)
-                } else {
-                    &plan.game_directory
-                };
-                launcher_win::spawn_process(
-                    &plan.launch_executable,
-                    &plan.launch_arguments,
-                    Some(directory),
-                    false,
-                )
-                .map(Some)
-            };
-            match launched {
-                Ok(child) => {
-                    summary.launched = true;
-                    summary.steps.push(if plan.launch_uri.is_some() {
-                        "launch:epic".to_owned()
-                    } else {
-                        format!("launch:{}", process_name(&plan.launch_executable))
-                    });
-                    if plan.launch_kind == LaunchKind::Direct {
-                        direct_start.set(true);
-                        publish_startup_phase(
-                            launcher_root,
-                            &plan.game_id,
-                            DIRECT_START_PHASE,
-                            "等待游戏主进程",
-                        );
-                        initial = child.map(|child| (child, std::time::Instant::now()));
-                    }
-                }
-                Err(error) => {
-                    note(&mut log, &format!("自动启动入口不可用：{error}"));
-                    manual = true;
-                }
-            }
-        }
-        if manual {
-            if !plan.deploy_only {
-                spec.tuning.startup_timeout = std::time::Duration::from_secs(120);
-            }
-            summary.steps.push("launch:waiting-manual".to_owned());
-            report_ready(true);
-        } else if summary.launched && initial.is_none() {
-            report_ready(false);
-        }
-
-        let targets = spec.game_targets.as_ref().expect("运行计划包含渲染路径");
-        let tracker = launcher_win::WinProcessTracker::new(targets.clone());
-        let probe = StartupProbe {
-            tracker: &tracker,
-            targets,
-            initial: std::cell::RefCell::new(initial),
-            report_ready: &report_ready,
-            feedback: &feedback,
-        };
-        let mut machine =
-            launcher_core::session::SessionMachine::new(spec.clone(), std::time::SystemTime::now());
-        let outcome = launcher_core::session::run_session_until(
-            &mut machine,
-            &spec,
-            &probe,
-            &launcher_win::SystemClock,
-            &|duration| std::thread::sleep(duration),
-            &|| Ok(cancellation.requested()),
-        )
-        .map_err(|error| {
-            Error::invalid(format!(
-                "会话监控失败：{error}\n无法确认游戏已退出，部署记录仍在：{}",
-                state.path().display(),
-            ))
-        })?;
-        note(&mut log, &format!("会话结束：{outcome:?}"));
-        summary.steps.push(format!("session:{outcome:?}"));
-        session_outcome = Some(outcome);
-    }
-
-    // 6) 已观察到游戏退出时可保留部署，其他会话结果继续走恢复与残留检查。
+    let session_outcome = monitor(&mut summary, &cancellation, official_launch_error, &mut log)?;
+    // 已观察到游戏退出时可保留部署，其他会话结果继续走恢复与残留检查。
     if plan.keep_deployment_on_exit
         && matches!(session_outcome, Some(SessionOutcome::GameExited { .. }))
         && !cancellation.requested()

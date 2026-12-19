@@ -211,7 +211,7 @@ pub fn write_status(path: &Path, status: &StatusSnapshot) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| Error::io(parent, error))?;
     }
-    let temporary = path.with_extension("json.tmp");
+    let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
     std::fs::write(&temporary, status.to_json()).map_err(|error| Error::io(&temporary, error))?;
     let outcome = std::fs::rename(&temporary, path).map_err(|error| Error::io(path, error));
     if temporary.exists() {

@@ -1089,8 +1089,31 @@ fn shell_open(file: &[u16], label: &str) -> Result<()> {
 
 /// 只探测"引擎会话是否在跑"：不抢占锁，拿不到就是没有。
 pub fn session_active() -> bool {
+    named_session_active(SINGLE_SESSION_MUTEX) || named_session_active(ACTIVE_ENGINES)
+}
+
+const ACTIVE_ENGINES: &str = "Global\\DlssgActiveEngines";
+
+pub struct EnginePresence(Handle);
+
+impl Drop for EnginePresence {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+// Keep the shared object alive without taking exclusive ownership.
+pub fn mark_engine_active() -> Result<EnginePresence> {
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide_str(ACTIVE_ENGINES).as_ptr()) };
+    if handle == 0 {
+        return Err(last_error());
+    }
+    Ok(EnginePresence(handle))
+}
+
+pub fn named_session_active(name: &str) -> bool {
     const SYNCHRONIZE: u32 = 0x0010_0000;
-    let name = wide_str(SINGLE_SESSION_MUTEX);
+    let name = wide_str(name);
     let handle = unsafe { OpenMutexW(SYNCHRONIZE, 0, name.as_ptr()) };
     if handle == 0 || handle == INVALID_HANDLE_VALUE {
         return false;

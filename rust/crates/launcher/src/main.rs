@@ -361,6 +361,18 @@ fn run() -> Result<u8, Failure> {
             let profile = preferences
                 .as_ref()
                 .and_then(|preferences| preferences.find(&game));
+            let _directory_guard = if let Some(profile) = profile {
+                Some(
+                    launcher_win::acquire_named_session(
+                        &engine::directory_mutex(&profile.directory),
+                        std::time::Duration::ZERO,
+                    )
+                    .map_err(|e| Failure::Usage(e.to_string()))?
+                    .ok_or_else(|| Failure::Usage("该目录已有任务正在运行".to_owned()))?,
+                )
+            } else {
+                None
+            };
             let message = engine::restore_existing(&root, &game, parsed.dry_run, profile)
                 .map_err(|error| Failure::Usage(format!("恢复失败：{error}")))?;
             let report = serde_json::json!({
@@ -495,27 +507,32 @@ fn check_elevated(parsed: &Arguments) -> Result<u8, Failure> {
     })
 }
 
-/// `--engine run`：单会话 → 状态发布 → 规划 → 执行（部署 → 启动/等待 → 恢复）。
+/// `--engine run`：游戏与目录互斥 → 状态发布 → 规划 → 执行（部署 → 启动/等待 → 恢复）。
 fn engine_run(parsed: &Arguments) -> Result<u8, Failure> {
     let game = parsed
         .game
         .clone()
         .ok_or_else(|| Failure::Usage("--engine run 需要 --game".to_owned()))?;
-    let guard = match launcher_win::acquire_single_session(std::time::Duration::ZERO) {
-        Ok(Some(guard)) => guard,
-        Ok(None) => {
-            write_engine_result(
-                parsed,
-                handoff::Outcome::SessionBusy {
-                    message: "另一个游戏会话正在运行。".to_owned(),
-                },
-                "{\n  \"code\": \"session-busy\",\n  \"message\": \"另一个游戏会话正在运行\"\n}\n",
-            )?;
-            return Ok(EXIT_SESSION_BUSY);
-        }
-        Err(error) => return Err(Failure::Usage(format!("单会话互斥不可用：{error}"))),
+    let busy = || -> Result<u8, Failure> {
+        write_engine_result(
+            parsed,
+            handoff::Outcome::SessionBusy {
+                message: "该游戏或目录已有任务正在运行。".to_owned(),
+            },
+            "{\n  \"code\": \"session-busy\",\n  \"message\": \"该游戏或目录已有任务正在运行\"\n}\n",
+        )?;
+        Ok(EXIT_SESSION_BUSY)
     };
-
+    if launcher_win::named_session_active(launcher_win::SINGLE_SESSION_MUTEX) {
+        return busy();
+    }
+    let acquire = |name: &str| {
+        launcher_win::acquire_named_session(name, std::time::Duration::ZERO)
+            .map_err(|e| Failure::Usage(format!("会话锁不可用：{e}")))
+    };
+    let Some(_game_guard) = acquire(&engine::game_mutex(&game))? else {
+        return busy();
+    };
     let root = parsed.root.clone().unwrap_or_else(|| {
         std::env::current_exe()
             .ok()
@@ -523,7 +540,29 @@ fn engine_run(parsed: &Arguments) -> Result<u8, Failure> {
             .unwrap_or_default()
     });
 
-    // 共享状态供重新打开窗口时查找会话。启动接管使用独立的请求报告。
+    // 偏好跟着"启动器安装位置"走，不跟 `--root`（资源根）走：
+    // 否则换个资源根就会读到另一个空的偏好目录，表现为"偏好里没有这个游戏"。
+    let install_base = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
+        .unwrap_or_else(|| root.clone());
+    let preferences_file = parsed
+        .preferences
+        .clone()
+        .or_else(|| launcher_core::prefs::preferences_path(&install_base).ok());
+    let preferences = load_preferences(preferences_file.as_deref())
+        .map_err(|error| Failure::Usage(format!("读不到偏好：{error}")))?;
+    let profile = preferences
+        .find(&game)
+        .cloned()
+        .ok_or_else(|| Failure::Usage(format!("偏好里没有这个游戏：{game}")))?;
+
+    let Some(_directory_guard) = acquire(&engine::directory_mutex(&profile.directory))? else {
+        return busy();
+    };
+    let _presence =
+        launcher_win::mark_engine_active().map_err(|e| Failure::Usage(e.to_string()))?;
+    // 保留旧版状态输出，界面使用各游戏独立的状态文件。启动接管使用独立的请求报告。
     if let Some(path) = parsed
         .report
         .as_ref()
@@ -548,7 +587,7 @@ fn engine_run(parsed: &Arguments) -> Result<u8, Failure> {
         let message = if launcher_running {
             "检测到官方启动器已在运行，复用"
         } else if parsed.ui_request_id.is_some() {
-            "正在准备游戏部署"
+            "正在准备游戏会话"
         } else {
             "引擎已接管"
         };
@@ -560,23 +599,6 @@ fn engine_run(parsed: &Arguments) -> Result<u8, Failure> {
     if parsed.hold_ms > 0 {
         std::thread::sleep(std::time::Duration::from_millis(parsed.hold_ms));
     }
-
-    // 偏好跟着"启动器安装位置"走，不跟 `--root`（资源根）走：
-    // 否则换个资源根就会读到另一个空的偏好目录，表现为"偏好里没有这个游戏"。
-    let install_base = std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
-        .unwrap_or_else(|| root.clone());
-    let preferences_file = parsed
-        .preferences
-        .clone()
-        .or_else(|| launcher_core::prefs::preferences_path(&install_base).ok());
-    let preferences = load_preferences(preferences_file.as_deref())
-        .map_err(|error| Failure::Usage(format!("读不到偏好：{error}")))?;
-    let profile = preferences
-        .find(&game)
-        .cloned()
-        .ok_or_else(|| Failure::Usage(format!("偏好里没有这个游戏：{game}")))?;
 
     let paths = engine::PlatformPaths {
         launcher_root: root.clone(),
@@ -606,7 +628,9 @@ fn engine_run(parsed: &Arguments) -> Result<u8, Failure> {
     write_engine_result(
         parsed,
         handoff::Outcome::Completed {
-            message: if summary.retained {
+            message: if profile.launch_only {
+                "仅启动会话已结束，未更改部署。"
+            } else if summary.retained {
                 "游戏已退出，部署已保留。需要撤销时请点「恢复原状」。"
             } else {
                 "会话已结束，部署已恢复。"
@@ -615,7 +639,6 @@ fn engine_run(parsed: &Arguments) -> Result<u8, Failure> {
         },
         &summary.to_json(),
     )?;
-    drop(guard);
     Ok(EXIT_OK)
 }
 
@@ -698,6 +721,7 @@ fn run_gui(arguments: &[String], host_pid: Option<u32>) -> Result<u8, Failure> {
                     id: game.id.clone(),
                     name: game.name.clone(),
                     directory: game.directory.clone(),
+                    directory_key: engine::directory_mutex(&game.directory),
                     status: view_model::derive_status(
                         game.directory.is_dir(),
                         pending.is_some(),
@@ -705,6 +729,7 @@ fn run_gui(arguments: &[String], host_pid: Option<u32>) -> Result<u8, Failure> {
                     ),
                     engine_host: game.engine_host.clone(),
                     deploy_only: game.deploy_only,
+                    launch_only: game.launch_only,
                     running,
                 });
             }

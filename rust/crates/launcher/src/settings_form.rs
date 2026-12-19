@@ -100,6 +100,7 @@ pub struct SettingsForm {
     pub deploy_engine_ini: bool,
     pub keep_deployment_on_exit: bool,
     pub deploy_only: bool,
+    pub launch_only: bool,
     pub wuthering_restart_grace_seconds: Option<u64>,
     /// 最近一次校验失败的原因；`None` 表示无错。
     pub error: Option<String>,
@@ -127,6 +128,7 @@ impl SettingsForm {
             deploy_engine_ini: true,
             keep_deployment_on_exit: false,
             deploy_only: false,
+            launch_only: false,
             wuthering_restart_grace_seconds: None,
             error: None,
             dirty: false,
@@ -154,6 +156,7 @@ impl SettingsForm {
         form.deploy_engine_ini = profile.deploy_engine_ini;
         form.keep_deployment_on_exit = profile.keep_deployment_on_exit;
         form.deploy_only = profile.deploy_only;
+        form.launch_only = profile.launch_only;
         form.wuthering_restart_grace_seconds = wuthering_restart_grace_seconds(profile);
         form.custom_ini_path = profile
             .config_source
@@ -451,7 +454,11 @@ impl SettingsForm {
         let render_changed = draft.render_executable != original.render_executable;
         let launch_changed = draft.launch_override != original.launch_override;
         let recovery_changed = self.keep_deployment_on_exit != original.keep_deployment_on_exit;
-        let deploy_only_changed = self.deploy_only != original.deploy_only;
+        if self.launch_only && self.deploy_only {
+            return Err("仅启动与仅部署不能同时开启".to_owned());
+        }
+        let mode_changed =
+            self.deploy_only != original.deploy_only || self.launch_only != original.launch_only;
         let restart_grace = self.changed_wuthering_restart_grace()?;
         let engine_changed = draft.engine_host != original.engine_host || render_changed;
         let quality_changed = self.quality_tier
@@ -466,7 +473,7 @@ impl SettingsForm {
             || render_changed
             || launch_changed
             || recovery_changed
-            || deploy_only_changed
+            || mode_changed
             || restart_grace.is_some()
             || engine_changed
             || quality_changed
@@ -501,8 +508,9 @@ impl SettingsForm {
         if recovery_changed {
             updated.keep_deployment_on_exit = self.keep_deployment_on_exit;
         }
-        if deploy_only_changed {
+        if mode_changed {
             updated.deploy_only = self.deploy_only;
+            updated.launch_only = self.launch_only;
         }
         if let Some(seconds) = restart_grace {
             updated.session_policy = Some(format!("hot-restart:{seconds}"));

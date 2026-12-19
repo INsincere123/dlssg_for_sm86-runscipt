@@ -316,10 +316,11 @@ impl LauncherApp {
     }
 
     fn configuration_lock(&self, id: &str) -> Option<String> {
-        if self
-            .pending
-            .iter()
-            .any(|request| request.request.game == id)
+        if self.engine_owner(id).is_some()
+            || self
+                .pending
+                .iter()
+                .any(|request| request.request.game == id)
         {
             return Some("该游戏正在处理启动或恢复请求，请等请求结束后再修改配置。".to_owned());
         }
@@ -520,17 +521,17 @@ impl LauncherApp {
             let mut action: Option<RowAction> = None;
             let mut name_actions: Vec<NameAction> = Vec::new();
             // 引擎正跑着哪个游戏：那一行的「恢复原状」要置灰（手动恢复会和引擎抢记录）。
-            let engine_owner = self.engine_owner();
-            let waiting = self.startup_waiting(engine_owner.as_ref());
-            let manual_game = waiting
-                .as_ref()
-                .filter(|status| status.phase == crate::engine::MANUAL_START_PHASE)
-                .map(|status| status.game_id.as_str());
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for (index, entry) in self.view.games.iter().enumerate() {
                     let selected = self.view.selected == Some(index);
                     let id = entry.id.clone();
                     let engine_host = EngineHost::confirmed(&entry.engine_host);
+                    let engine_owner = self.engine_owner(&id);
+                    let waiting = self.startup_waiting(engine_owner.as_ref());
+                    let manual_game = waiting
+                        .as_ref()
+                        .filter(|status| status.phase == crate::engine::MANUAL_START_PHASE)
+                        .map(|status| status.game_id.as_str());
                     let engine_busy_here =
                         engine_owner.as_ref().is_some_and(|(owner, _)| owner == &id);
                     let allow_stop = self.can_dispatch(Command::Stop, &id, engine_owner.as_ref());
@@ -549,7 +550,9 @@ impl LauncherApp {
                                 .add_enabled(
                                     allow_stop,
                                     egui::Button::new(
-                                        egui::RichText::new(if running {
+                                        egui::RichText::new(if entry.launch_only {
+                                            if running { "结束" } else { "中止" }
+                                        } else if running {
                                             "结束并恢复"
                                         } else {
                                             "中止并恢复"
@@ -557,7 +560,9 @@ impl LauncherApp {
                                         .strong(),
                                     ),
                                 )
-                                .on_hover_text(if running {
+                                .on_hover_text(if entry.launch_only {
+                                    "结束游戏或中止等待，不还原文件"
+                                } else if running {
                                     "结束已核验的游戏和官方启动器进程，然后恢复原状"
                                 } else {
                                     "中止当前启动等待，结束游戏及其官方启动器并恢复部署"
@@ -568,20 +573,18 @@ impl LauncherApp {
                                 action = Some(RowAction::Stop(id.clone()));
                             }
                         } else {
-                            let can_launch = entry.status.can_launch()
-                                && !self.view.session_running()
-                                && allow_run;
+                            let can_launch = entry.status.can_launch() && allow_run;
                             if ui
                                 .add_enabled(can_launch, egui::Button::new(entry.launch_label()))
-                                .on_hover_text(if entry.deploy_only {
+                                .on_hover_text(if entry.launch_only {
+                                    "仅启动并监控游戏，不更改部署"
+                                } else if entry.deploy_only {
                                     "部署资源并持续等待手动启动游戏，不调用启动入口"
                                 } else {
                                     "部署资源并启动（二游会先拉起官方启动器）"
                                 })
-                                .on_disabled_hover_text(if !self.pending.is_empty() {
-                                    "正在处理前一次引擎请求"
-                                } else if self.view.session_running() {
-                                    "已有游戏会话正在运行"
+                                .on_disabled_hover_text(if !allow_run {
+                                    "该游戏或目录已有任务正在运行"
                                 } else {
                                     entry.status.text()
                                 })
@@ -670,7 +673,11 @@ impl LauncherApp {
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
-                                .button("移除")
+                                .add_enabled(
+                                    !engine_busy_here
+                                        && !self.pending.iter().any(|p| p.request.game == id),
+                                    egui::Button::new("移除"),
+                                )
                                 .on_hover_text("从列表移除这条记录（不动磁盘）")
                                 .clicked()
                             {
@@ -780,9 +787,11 @@ impl LauncherApp {
             id: profile.id.clone(),
             name: profile.name.clone(),
             directory: profile.directory.clone(),
+            directory_key: crate::engine::directory_mutex(&profile.directory),
             status,
             engine_host: profile.engine_host.clone(),
             deploy_only: profile.deploy_only,
+            launch_only: profile.launch_only,
             running,
         });
         self.view.select_by_id(&profile.id);
@@ -1877,38 +1886,37 @@ impl LauncherApp {
         crate::about::logs_directory(&self.root).join(name)
     }
 
-    /// 核对持有活动部署记录的引擎。状态文件只用于重新打开窗口后的会话提示。
-    fn engine_owner(&self) -> Option<(String, u32)> {
-        let owns_record = |game, pid| {
-            launcher_core::journal_store::load_for_game(&self.root, game)
+    fn engine_owner(&self, game: &str) -> Option<(String, u32)> {
+        if let Some(pid) = self
+            .pending
+            .iter()
+            .find(|p| p.request.game == game && p.request.command == Command::Run)
+            .and_then(Pending::child_pid)
+        {
+            if launcher_core::journal_store::load_for_game(&self.root, game)
                 .ok()
                 .flatten()
-                .is_some_and(|(_, record)| record.script_pid == pid)
-        };
-        for pending in &self.pending {
-            if pending.request.command != Command::Run {
-                continue;
-            }
-            if let Some(pid) = pending
-                .child_pid()
-                .filter(|pid| owns_record(&pending.request.game, *pid))
+                .is_some_and(|(_, journal)| journal.script_pid == pid)
             {
-                return Some((pending.request.game.clone(), pid));
+                return Some((game.to_owned(), pid));
             }
         }
-        if !launcher_win::session_active() {
+        if !launcher_win::named_session_active(&crate::engine::game_mutex(game)) {
             return None;
         }
-        let status = launcher_win::ipc::read_status(&self.report_path("status.json"))?;
-        (launcher_win::process_running(status.pid) && owns_record(&status.game_id, status.pid))
+        let status =
+            launcher_win::ipc::read_status(&crate::engine::game_status_path(&self.root, game))?;
+        (status.game_id == game && launcher_win::process_running(status.pid))
             .then_some((status.game_id, status.pid))
     }
+
     fn startup_waiting(
         &self,
         owner: Option<&(String, u32)>,
     ) -> Option<launcher_win::ipc::StatusSnapshot> {
         let (id, pid) = owner?;
-        let status = launcher_win::ipc::read_status(&self.report_path("status.json"))?;
+        let status =
+            launcher_win::ipc::read_status(&crate::engine::game_status_path(&self.root, id))?;
         (status.game_id == *id
             && status.pid == *pid
             && matches!(
@@ -1922,7 +1930,7 @@ impl LauncherApp {
     ///
     /// 以前把"全局会话在跑"写进每一行的状态，结果一款游戏在跑会让所有行都显示"运行中"，
     /// 真正在跑的那一行反而显示"已部署"（2026-11-23 真机反馈）。现在状态只看本行事实，
-    /// 全局会话只用来禁用其它行的「启动」。
+    /// 全局会话仅用于标题与显卡操作。
     fn refresh_rows(&mut self) {
         let due = self
             .last_refresh
@@ -1977,6 +1985,7 @@ impl LauncherApp {
             if let Some(profile) = profile {
                 entry.engine_host.clone_from(&profile.engine_host);
                 entry.deploy_only = profile.deploy_only;
+                entry.launch_only = profile.launch_only;
             }
             entry.status = crate::view_model::derive_status(
                 entry.directory.is_dir(),
@@ -1989,19 +1998,38 @@ impl LauncherApp {
 
     /// 只有当前游戏对应的引擎可以与一个中止请求并行。
     fn can_dispatch(&self, command: Command, game: &str, owner: Option<&(String, u32)>) -> bool {
+        if let Some(entry) = self.view.games.iter().find(|e| e.id == game) {
+            let directory_busy = self.view.games.iter().any(|other| {
+                other.id != game
+                    && other.directory_key == entry.directory_key
+                    && (self.pending.iter().any(|p| p.request.game == other.id)
+                        || self.engine_owner(&other.id).is_some())
+            });
+            if directory_busy
+                || (command != Command::Stop
+                    && (owner.is_some()
+                        || self.view.games.iter().any(|other| {
+                            other.directory_key == entry.directory_key && other.running
+                        })))
+            {
+                return false;
+            }
+        }
         handoff::can_start(
-            self.pending.iter().map(|pending| {
-                let same_engine = pending.request.game == game
-                    && owner
+            self.pending
+                .iter()
+                .filter(|p| p.request.game == game)
+                .map(|pending| {
+                    let same_engine = owner
                         .is_some_and(|(id, pid)| id == game && pending.child_pid() == Some(*pid));
-                (pending.request.command, same_engine)
-            }),
+                    (pending.request.command, same_engine)
+                }),
             command,
         )
     }
 
     fn hand_off(&mut self, command: Command, game: &str) {
-        let engine_owner = self.engine_owner();
+        let engine_owner = self.engine_owner(game);
         if !self.can_dispatch(command, game, engine_owner.as_ref()) {
             self.view.notice = "正在处理前一次引擎请求，请等它结束。".to_owned();
             return;
@@ -2012,7 +2040,7 @@ impl LauncherApp {
         match Pending::start(request, &self.root, &logs) {
             Ok(pending) => {
                 if command == Command::Stop {
-                    for request in &mut self.pending {
+                    for request in self.pending.iter_mut().filter(|p| p.request.game == game) {
                         request.keep_visible();
                     }
                 }
@@ -2054,7 +2082,7 @@ impl LauncherApp {
                     self.view.notice = format!("「{game}」的提权子进程已创建，正在等待{action}。");
                 }
                 Event::Accepted { auto_hide } => {
-                    let owner = self.engine_owner();
+                    let owner = self.engine_owner(&request.game);
                     let manual = self.startup_waiting(owner.as_ref()).filter(|status| {
                         status.game_id == request.game
                             && status.phase == crate::engine::MANUAL_START_PHASE
@@ -2350,11 +2378,26 @@ impl LauncherApp {
     }
 
     fn draw_advanced(ui: &mut egui::Ui, form: &mut SettingsForm) {
-        form.dirty |= ui.checkbox(&mut form.deploy_only, "仅部署").changed();
+        if ui.checkbox(&mut form.launch_only, "仅启动").changed() {
+            form.dirty = true;
+            if form.launch_only {
+                form.deploy_only = false;
+            }
+        }
+        ui.label("仅启动并监控游戏，不部署资源，退出时不还原文件。");
+        if ui.checkbox(&mut form.deploy_only, "仅部署").changed() {
+            form.dirty = true;
+            if form.deploy_only {
+                form.launch_only = false;
+            }
+        }
         ui.label("部署后持续等待你从原入口手动启动游戏，可随时点「中止并恢复」。退出后的恢复方式由下方选项控制。");
         ui.separator();
         form.dirty |= ui
-            .checkbox(&mut form.keep_deployment_on_exit, "游戏退出后保留部署")
+            .add_enabled(
+                !form.launch_only,
+                egui::Checkbox::new(&mut form.keep_deployment_on_exit, "游戏退出后保留部署"),
+            )
             .changed();
         ui.label("游戏退出后可从原入口再次启动。要撤销部署、重新部署或修改配置，请先在游戏列表点「恢复原状」。");
 
@@ -3513,6 +3556,22 @@ mod tests {
         assert!(!app.gpu.as_ref().unwrap().confirm_restart);
         dialog_frame(&mut app, &ctx, key(egui::Key::Escape, false));
         assert!(app.gpu.is_none());
+    }
+
+    #[test]
+    fn launch_only_is_persisted_per_game_and_directory_conflicts_block_dispatch() {
+        let (_root, mut app) = fixture("launch-only-settings");
+        app.open_settings("a", SettingsView::Advanced);
+        let mut form = app.settings.take().unwrap();
+        form.launch_only = true;
+        assert!(app.save_settings(&mut form));
+        app.open_settings("a", SettingsView::Advanced);
+        assert!(app.settings.as_ref().unwrap().launch_only);
+        assert!(!app.load_profile("b").unwrap().launch_only);
+        app.view.games[0].running = true;
+        assert!(app.can_dispatch(Command::Run, "b", None));
+        app.view.games[1].directory_key = app.view.games[0].directory_key.clone();
+        assert!(!app.can_dispatch(Command::Run, "b", None));
     }
 
     #[test]

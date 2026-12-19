@@ -895,6 +895,42 @@ fn deploy_only_skips_launch_entries_and_monitors_manual_games_or_cancellation() 
             "{accepted}"
         );
         if mode == "Cancel" {
+            // Keep the first deployment waiting while another directory deploys and restores.
+            let mut other = prefs.games[0].clone();
+            other.id = "parallel".into();
+            other.directory = root.join("other");
+            other.deploy_engine_ini = false;
+            let target = other
+                .directory
+                .join("Project/Binaries/Win64/Game-Win64-Shipping.exe");
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::copy(binary(), &target).unwrap();
+            prefs.games.push(other);
+            launcher_core::preferences::save(&preferences, &prefs).unwrap();
+            let parallel_report = root.join("parallel.json");
+            assert!(
+                Command::new(binary())
+                    .args([
+                        "--engine",
+                        "run",
+                        "--game",
+                        "parallel",
+                        "--skip-launch",
+                        "--root"
+                    ])
+                    .arg(&root)
+                    .arg("--preferences")
+                    .arg(&preferences)
+                    .arg("--report")
+                    .arg(&parallel_report)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let result: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(parallel_report).unwrap()).unwrap();
+            assert_eq!(result["restored"], true);
+            assert!(engine.0.try_wait().unwrap().is_none());
             let (_, record) = launcher_core::journal_store::load_for_game(&root, "fixture")
                 .unwrap()
                 .unwrap();
@@ -959,6 +995,96 @@ fn deploy_only_skips_launch_entries_and_monitors_manual_games_or_cancellation() 
         drop(engine);
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[test]
+fn launch_only_runs_independently_and_locks_shared_directories() {
+    let _guard = SESSION_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    wait_for_free_session();
+    let (root, preferences) = engine_fixture("parallel-launch");
+    let mut prefs = launcher_core::preferences::load(&preferences).unwrap();
+    let profile = &mut prefs.games[0];
+    profile.launch_only = true;
+    profile.launch_arguments = Some(vec![
+        "--engine".into(),
+        "check".into(),
+        "--sleep-ms".into(),
+        "5500".into(),
+    ]);
+    profile.session_policy = Some("first-exit".into());
+    let mut alias = profile.clone();
+    alias.id = "alias".into();
+    let mut second = profile.clone();
+    second.id = "second".into();
+    second.directory = root.join("other");
+    prefs.games.extend([alias, second]);
+    launcher_core::preferences::save(&preferences, &prefs).unwrap();
+    for dir in ["game", "other"] {
+        let render = root
+            .join(dir)
+            .join("Project/Binaries/Win64/Game-Win64-Shipping.exe");
+        std::fs::create_dir_all(render.parent().unwrap()).unwrap();
+        std::fs::copy(binary(), render).unwrap();
+    }
+    std::fs::remove_file(root.join("version.dll")).unwrap();
+    std::fs::remove_file(root.join("配置/fixture/Engine.ini")).unwrap();
+    let command = |action: &str, id: &str| {
+        let mut cmd = Command::new(binary());
+        cmd.args(["--engine", action, "--game", id, "--root"])
+            .arg(&root)
+            .arg("--preferences")
+            .arg(&preferences)
+            .arg("--report")
+            .arg(root.join(format!("{action}-{id}.json")));
+        cmd
+    };
+    let start = |id: &str| {
+        let mut child = command("run", id).spawn().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let key = launcher_core::path::sha256_upper(id.as_bytes())[..32].to_ascii_lowercase();
+        let status = root.join(format!("logs/status-{key}.json"));
+        while !launcher_win::ipc::read_status(&status)
+            .is_some_and(|s| s.game_id == id && s.phase == "waiting-direct")
+        {
+            assert!(
+                child.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline,
+                "{id}: {}",
+                root.display()
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            launcher_core::journal_store::load_for_game(&root, id)
+                .unwrap()
+                .is_none()
+        );
+        child
+    };
+    let mut first = start("fixture");
+    assert_eq!(command("run", "alias").status().unwrap().code(), Some(6));
+    let mut second = start("second");
+    assert!(command("stop", "fixture").status().unwrap().success());
+    assert!(first.wait().unwrap().success());
+    assert!(second.try_wait().unwrap().is_none());
+    assert!(second.wait().unwrap().success());
+    for id in ["fixture", "second"] {
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join(format!("run-{id}.json"))).unwrap())
+                .unwrap();
+        assert_eq!(report["launched"], true);
+        assert_eq!(report["restored"], false);
+        assert_eq!(report["resources"], 0);
+    }
+    assert!(
+        command("run", "alias")
+            .arg("--dry-run")
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
