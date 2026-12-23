@@ -60,6 +60,17 @@ pub fn restore(
     ensure_stopped: &ProcessGate<'_>,
     allowed_links: &[(PathBuf, PathBuf)],
 ) -> Result<RestoreOutcome> {
+    restore_with_gate(session, ops, options, ensure_stopped, allowed_links)
+}
+
+/// 允许引擎在恢复前的最后一次进程检查中接续监控并更新会话结果。
+pub fn restore_with_gate(
+    session: &mut DeploymentSession<'_>,
+    ops: &dyn SymlinkOps,
+    options: &RestoreOptions,
+    ensure_stopped: impl FnOnce(bool) -> Result<()>,
+    allowed_links: &[(PathBuf, PathBuf)],
+) -> Result<RestoreOutcome> {
     if options.preview {
         return preview_recovery(
             session.journal(),

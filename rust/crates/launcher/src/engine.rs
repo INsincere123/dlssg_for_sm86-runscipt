@@ -20,7 +20,9 @@ use launcher_core::error::{Error, Result};
 use launcher_core::journal::{DeploymentProcesses, Journal};
 use launcher_core::preferences::GameProfile;
 use launcher_core::resources::{Deployment, ProxyChoice};
-use launcher_core::session::ExecutableTargets;
+use launcher_core::session::{
+    ExecutableTargets, RestartEvent, SessionMachine, SessionOutcome, SessionPolicy, SessionSpec,
+};
 
 /// 一次运行需要的全部路径与信息。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -924,7 +926,9 @@ fn restore_record(
         journal,
     )?;
     let deployment = Deployment::new(&resource_root, &render, proxy);
-    let outcome = restore_deployment(state, &deployment, processes, false)?;
+    let outcome = restore_deployment(state, &deployment, false, |auto| {
+        ensure_processes_stopped(processes, auto)
+    })?;
     Ok(format!(
         "恢复完成：{} 步，记录已删除（{}）{}",
         outcome.restored.len(),
@@ -941,21 +945,21 @@ fn restore_record(
 fn restore_deployment(
     mut state: launcher_core::journal_store::DeploymentSession<'_>,
     deployment: &Deployment<'_>,
-    processes: &DeploymentProcesses,
     automatic: bool,
+    gate: impl FnOnce(bool) -> Result<()>,
 ) -> Result<launcher_core::restore::RestoreOutcome> {
     use launcher_core::{resources, restore};
 
     let ops = launcher_win::WinSymlinkOps;
     let allowed_links = deployment.recovery_links();
-    let outcome = restore::restore(
+    let outcome = restore::restore_with_gate(
         &mut state,
         &ops,
         &restore::RestoreOptions {
             automatic,
             ..restore::RestoreOptions::default()
         },
-        &|automatic| ensure_processes_stopped(processes, automatic),
+        gate,
         &allowed_links,
     )?;
     let journal = state.journal();
@@ -977,7 +981,9 @@ fn rollback_error(
     error: Error,
 ) -> Error {
     let record = state.path().to_path_buf();
-    match restore_deployment(state, deployment, processes, true) {
+    match restore_deployment(state, deployment, true, |auto| {
+        ensure_processes_stopped(processes, auto)
+    }) {
         Ok(_) => Error::invalid(format!("{stage}失败：{error}\n部署已回滚，残留检查通过。")),
         Err(rollback) => Error::invalid(format!(
             "{stage}失败：{error}\n部署回滚失败：{rollback}\n请保留部署记录并重试恢复：{}",
@@ -1192,6 +1198,61 @@ pub fn publish_startup_phase(root: &Path, game_id: &str, phase: &str, message: &
     let _ = launcher_win::ipc::write_status(&path, &status);
 }
 
+fn monitor_game(
+    machine: &mut SessionMachine,
+    spec: &SessionSpec,
+    probe: &dyn launcher_core::ops::ProcessProbe,
+    cancelled: &dyn Fn() -> Result<bool>,
+    mut log: impl FnMut(&str),
+) -> Result<SessionOutcome> {
+    launcher_core::session::run_session_with_events(
+        machine,
+        spec,
+        probe,
+        &launcher_win::SystemClock,
+        &std::thread::sleep,
+        cancelled,
+        |event| match event {
+            RestartEvent::Waiting(grace) => log(&format!(
+                "游戏进程已退出，等待热重启（{} 秒）",
+                grace.as_secs()
+            )),
+            RestartEvent::Resumed(count) => {
+                log(&format!("检测到热重启，继续监控（第 {count} 次）"))
+            }
+            RestartEvent::Expired => log("热重启等待结束，未检测到游戏进程"),
+        },
+    )
+}
+
+// 位于恢复的进程检查点。每次接续结束后必须重新取快照，直到确认可以恢复。
+fn recheck_hot_restart(
+    spec: &SessionSpec,
+    outcome: &mut SessionOutcome,
+    mut snapshot: impl FnMut() -> Result<Vec<launcher_core::ops::ProcessEntry>>,
+    cancelled: impl Fn() -> bool,
+    mut resume: impl FnMut(&ExecutableTargets, u32, u32) -> Result<SessionOutcome>,
+) -> Result<()> {
+    let targets = spec
+        .game_targets
+        .as_ref()
+        .ok_or_else(|| Error::invalid("缺少渲染进程路径"))?;
+    loop {
+        let entries = snapshot()?;
+        let matching = targets.matching(&entries)?;
+        let Some(process) = matching.first() else {
+            return Ok(());
+        };
+        let SessionOutcome::GameExited { restarts } = *outcome else {
+            return Err(Error::invalid("目标进程仍在运行，部署已保留。"));
+        };
+        if cancelled() {
+            return Err(Error::invalid("中止时目标进程仍在运行，部署已保留。"));
+        }
+        *outcome = resume(targets, process.pid, restarts)?;
+    }
+}
+
 /// 直启的子进程可能只是同路径的短命中转进程。
 struct StartupProbe<'a> {
     tracker: &'a launcher_win::WinProcessTracker,
@@ -1312,6 +1373,14 @@ pub fn execute(
             let _ = log.write(launcher_core::log::Level::Info, message);
         }
     };
+    let record_end = |outcome: &Option<SessionOutcome>,
+                      log: &mut Option<launcher_core::log::LauncherLog>,
+                      summary: &mut RunSummary| {
+        if let Some(outcome) = outcome {
+            note(log, &format!("会话结束：{outcome:?}"));
+            summary.steps.push(format!("session:{outcome:?}"));
+        }
+    };
     let spec = session_spec(plan)?;
     let monitor = |summary: &mut RunSummary,
                    cancellation: &launcher_win::activate::SessionCancellation,
@@ -1354,7 +1423,7 @@ pub fn execute(
                     accept(manual);
                 }
             };
-            let mut spec = spec;
+            let mut spec = spec.clone();
             let mut initial = None;
             let mut manual = plan.deploy_only
                 || plan.launch_kind == LaunchKind::Manual
@@ -1429,13 +1498,12 @@ pub fn execute(
                 spec.clone(),
                 std::time::SystemTime::now(),
             );
-            let outcome = launcher_core::session::run_session_until(
+            let outcome = monitor_game(
                 &mut machine,
                 &spec,
                 &probe,
-                &launcher_win::SystemClock,
-                &|duration| std::thread::sleep(duration),
                 &|| Ok(cancellation.requested()),
+                |message| note(log, message),
             )
             .map_err(|error| {
                 if plan.launch_only {
@@ -1447,9 +1515,10 @@ pub fn execute(
                     ))
                 }
             })?;
-            note(log, &format!("会话结束：{outcome:?}"));
-            summary.steps.push(format!("session:{outcome:?}"));
             session_outcome = Some(outcome);
+            if plan.launch_only {
+                record_end(&session_outcome, log, summary);
+            }
         }
 
         Ok(session_outcome)
@@ -1776,13 +1845,14 @@ pub fn execute(
         ));
     }
 
-    use launcher_core::session::SessionOutcome;
-    let session_outcome = monitor(&mut summary, &cancellation, official_launch_error, &mut log)?;
+    let mut session_outcome =
+        monitor(&mut summary, &cancellation, official_launch_error, &mut log)?;
     // 已观察到游戏退出时可保留部署，其他会话结果继续走恢复与残留检查。
     if plan.keep_deployment_on_exit
         && matches!(session_outcome, Some(SessionOutcome::GameExited { .. }))
         && !cancellation.requested()
     {
+        record_end(&session_outcome, &mut log, &mut summary);
         summary.retained = true;
         summary.steps.push("restore:retained".to_owned());
         note(
@@ -1790,7 +1860,46 @@ pub fn execute(
             &format!("游戏退出后保留部署，恢复记录：{}", state.path().display()),
         );
     } else {
-        let outcome = restore_deployment(state, &deployment, &processes, true)?;
+        let outcome = restore_deployment(state, &deployment, true, |automatic| {
+            if plan.game_id == "wuthering"
+                && matches!(spec.policy, SessionPolicy::HotRestart { .. })
+                && let Some(outcome @ SessionOutcome::GameExited { .. }) = session_outcome.as_mut()
+            {
+                use launcher_core::ops::ProcessProbe;
+                recheck_hot_restart(
+                    &spec,
+                    outcome,
+                    || launcher_win::WinProcessProbe.list(),
+                    || cancellation.requested(),
+                    |targets, pid, previous| {
+                        let mut machine = SessionMachine::resume_hot_restart(
+                            spec.clone(),
+                            std::time::SystemTime::now(),
+                            previous,
+                        );
+                        note(
+                            &mut log,
+                            &format!(
+                                "恢复前复查检测到热重启（PID {pid}，第 {} 次），保留部署并继续监控",
+                                machine.restarts()
+                            ),
+                        );
+                        let tracker = launcher_win::WinProcessTracker::new(targets.clone());
+                        monitor_game(
+                            &mut machine,
+                            &spec,
+                            &tracker,
+                            &|| Ok(cancellation.requested()),
+                            |message| note(&mut log, message),
+                        )
+                    },
+                )?;
+            } else {
+                ensure_processes_stopped(&processes, automatic)?;
+            }
+            record_end(&session_outcome, &mut log, &mut summary);
+            Ok(())
+        })?;
         summary.restored = outcome.is_complete();
         for warning in &outcome.warnings {
             note(&mut log, warning);
@@ -1814,6 +1923,62 @@ pub fn execute(
 mod tests {
     use super::*;
     use launcher_core::preferences::GameProfile;
+
+    #[test]
+    fn recovery_rechecks_every_restart_and_preserves_the_count() {
+        use launcher_core::ops::ProcessEntry;
+        let path = Path::new(r"D:\game\Client.exe");
+        let spec = SessionSpec::new(SessionPolicy::wuthering())
+            .with_game_executable(path)
+            .unwrap();
+        let entry = |pid, path: &Path| ProcessEntry {
+            pid,
+            name: "Client".into(),
+            executable: Some(path.to_owned()),
+            started_at: None,
+        };
+        let mut snapshots = [
+            vec![entry(10, path)],
+            vec![entry(20, path)],
+            vec![entry(30, Path::new(r"D:\other\Client.exe"))],
+        ]
+        .into_iter();
+        let mut outcome = SessionOutcome::GameExited { restarts: 2 };
+        let mut resumed = Vec::new();
+        recheck_hot_restart(
+            &spec,
+            &mut outcome,
+            || Ok(snapshots.next().unwrap()),
+            || false,
+            |_, pid, previous| {
+                resumed.push((pid, previous));
+                Ok(SessionOutcome::GameExited {
+                    restarts: previous + 1,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(resumed, [(10, 2), (20, 3)]);
+        assert_eq!(outcome, SessionOutcome::GameExited { restarts: 4 });
+        assert_eq!(snapshots.len(), 0);
+
+        for (cancelled, executable) in [(true, Some(path.to_owned())), (false, None)] {
+            let process = ProcessEntry {
+                executable,
+                ..entry(40, path)
+            };
+            assert!(
+                recheck_hot_restart(
+                    &spec,
+                    &mut outcome,
+                    || Ok(vec![process.clone()]),
+                    || cancelled,
+                    |_, _, _| panic!("中止或路径不明时不能接续")
+                )
+                .is_err()
+            );
+        }
+    }
 
     struct Tree(PathBuf);
 

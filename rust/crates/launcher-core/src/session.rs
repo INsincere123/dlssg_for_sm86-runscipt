@@ -299,6 +299,15 @@ impl SessionMachine {
         }
     }
 
+    /// 恢复前已核验新进程。直接从运行态继续，即使下一次采样时它已经退出。
+    pub fn resume_hot_restart(spec: SessionSpec, now: SystemTime, previous: u32) -> Self {
+        Self {
+            state: State::Running,
+            restarts: previous + 1,
+            ..Self::new(spec, now)
+        }
+    }
+
     pub fn outcome(&self) -> Option<&SessionOutcome> {
         self.finished.as_ref()
     }
@@ -415,6 +424,26 @@ pub fn run_session_until(
     sleep: &dyn Fn(Duration),
     cancelled: &dyn Fn() -> Result<bool>,
 ) -> Result<SessionOutcome> {
+    run_session_with_events(machine, spec, probe, clock, sleep, cancelled, |_| {})
+}
+
+/// 仅在热重启状态切换时通知，避免每次轮询都写日志。
+#[derive(Debug, PartialEq, Eq)]
+pub enum RestartEvent {
+    Waiting(Duration),
+    Resumed(u32),
+    Expired,
+}
+
+pub fn run_session_with_events(
+    machine: &mut SessionMachine,
+    spec: &SessionSpec,
+    probe: &dyn ProcessProbe,
+    clock: &dyn crate::ops::Clock,
+    sleep: &dyn Fn(Duration),
+    cancelled: &dyn Fn() -> Result<bool>,
+    mut notify: impl FnMut(RestartEvent),
+) -> Result<SessionOutcome> {
     let mut path_recheck_remaining = PROCESS_PATH_RECHECK_WINDOW;
     loop {
         let processes = probe.list()?;
@@ -436,7 +465,17 @@ pub fn run_session_until(
             return Ok(SessionOutcome::Cancelled);
         }
         let now = clock.now();
-        if let Some(outcome) = machine.update(running, now) {
+        let waiting = matches!(machine.state, State::RestartGrace { .. });
+        let outcome = machine.update(running, now);
+        if let SessionPolicy::HotRestart { grace } = spec.policy {
+            match (waiting, &machine.state) {
+                (false, State::RestartGrace { .. }) => notify(RestartEvent::Waiting(grace)),
+                (true, State::Running) => notify(RestartEvent::Resumed(machine.restarts())),
+                (true, _) if outcome.is_some() => notify(RestartEvent::Expired),
+                _ => {}
+            }
+        }
+        if let Some(outcome) = outcome {
             return Ok(outcome);
         }
         if spec.poll_interval.is_zero() {
@@ -646,23 +685,68 @@ mod tests {
         assert!(set.launcher_running);
     }
 
-    #[test]
-    fn session_rechecks_a_missing_process_path_before_reporting_exit_or_failure() {
-        use std::cell::{Cell, RefCell};
+    use std::cell::{Cell, RefCell};
 
-        struct Snapshots(RefCell<std::vec::IntoIter<Vec<ProcessEntry>>>);
-        impl ProcessProbe for Snapshots {
-            fn list(&self) -> Result<Vec<ProcessEntry>> {
-                Ok(self.0.borrow_mut().next().expect("复查超出预期次数"))
-            }
-            fn current(&self) -> Result<ProcessEntry> {
-                unreachable!()
-            }
-            fn started_at(&self, _pid: u32) -> Result<SystemTime> {
-                unreachable!()
+    struct Snapshots(RefCell<std::vec::IntoIter<Vec<ProcessEntry>>>);
+    impl ProcessProbe for Snapshots {
+        fn list(&self) -> Result<Vec<ProcessEntry>> {
+            Ok(self.0.borrow_mut().next().expect("复查超出预期次数"))
+        }
+        fn current(&self) -> Result<ProcessEntry> {
+            unreachable!()
+        }
+        fn started_at(&self, _pid: u32) -> Result<SystemTime> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn late_restart_logs_only_transitions_and_keeps_monitoring() {
+        struct Clock(Cell<u64>);
+        impl crate::ops::Clock for Clock {
+            fn now(&self) -> SystemTime {
+                at(self.0.get())
             }
         }
+        let clock = Clock(Cell::new(0));
+        let grace = Duration::from_secs(2);
+        let spec = SessionSpec::new(SessionPolicy::HotRestart { grace }).with_game("Client");
+        let mut machine = SessionMachine::resume_hot_restart(spec.clone(), at(0), 2);
+        let client = ProcessEntry {
+            pid: 100,
+            name: "Client".into(),
+            executable: None,
+            started_at: None,
+        };
+        // 复查发现的进程在下轮采样前退出，随后另一个进程恰好在截止时出现。
+        let probe = Snapshots(RefCell::new(
+            vec![vec![], vec![], vec![client], vec![], vec![], vec![]].into_iter(),
+        ));
+        let mut events = Vec::new();
+        let result = run_session_with_events(
+            &mut machine,
+            &spec,
+            &probe,
+            &clock,
+            &|delay| clock.0.set(clock.0.get() + delay.as_secs()),
+            &|| Ok(false),
+            |event| events.push(event),
+        )
+        .unwrap();
+        assert_eq!(result, SessionOutcome::GameExited { restarts: 4 });
+        assert_eq!(
+            events,
+            [
+                RestartEvent::Waiting(grace),
+                RestartEvent::Resumed(4),
+                RestartEvent::Waiting(grace),
+                RestartEvent::Expired
+            ]
+        );
+    }
 
+    #[test]
+    fn session_rechecks_a_missing_process_path_before_reporting_exit_or_failure() {
         let spec = SessionSpec::new(SessionPolicy::FirstExit)
             .with_game_executable(Path::new(r"D:\game\HTGame.exe"))
             .unwrap();
