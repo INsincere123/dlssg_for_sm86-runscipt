@@ -2406,6 +2406,58 @@ impl LauncherApp {
             .changed();
         ui.label("游戏退出后可从原入口再次启动。要撤销部署、重新部署或修改配置，请先在游戏列表点「恢复原状」。");
 
+        {
+            let close = &mut form.launcher_close;
+            ui.separator();
+            ui.horizontal(|ui| {
+                form.dirty |= ui
+                    .checkbox(&mut close.enabled, "自动关闭游戏官方启动器")
+                    .changed();
+                ui.add_enabled_ui(close.enabled, |ui| {
+                    ui.label("关闭延迟");
+                    form.dirty |= ui
+                        .add(
+                            egui::DragValue::new(&mut close.seconds)
+                                .range(launcher_core::preferences::LauncherClose::RANGE)
+                                .clamp_existing_to_range(false)
+                                .suffix(" 秒"),
+                        )
+                        .changed();
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.label("关闭目标");
+                if ui.button("选择启动器 EXE…").clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .add_filter("EXE", &["exe"])
+                        .pick_file()
+                {
+                    close.executable = Some(path);
+                    form.dirty = true;
+                }
+                if ui
+                    .add_enabled(
+                        close.executable.is_some(),
+                        egui::Button::new("跟随启动入口"),
+                    )
+                    .clicked()
+                {
+                    close.executable = None;
+                    form.dirty = true;
+                }
+                if let Some(path) = &close.executable {
+                    let label = path.display().to_string();
+                    ui.add(egui::Label::new(&label).truncate())
+                        .on_hover_text(label);
+                }
+            });
+            if close.executable.is_none() {
+                ui.label(
+                    "默认跟随「路径 → 启动入口」。入口是游戏本体或平台客户端时，请单独选择启动器 EXE。",
+                );
+            }
+            ui.label("游戏运行后计时，到期结束目标进程，包括已打开的实例。启动入口不变，排除 Steam 和 Epic 客户端。");
+        }
         if form.game_id != "wuthering" {
             return;
         }
@@ -3826,14 +3878,17 @@ mod tests {
         assert!(generic.contains("游戏退出后保留部署"), "{generic}");
         assert!(!generic.contains("热重启等待时间"), "{generic}");
 
-        app.persist_profile(GameProfile::new(
-            "wuthering",
-            "鸣潮",
-            root.0.join("wuthering"),
-        ))
-        .unwrap();
+        assert!(generic.contains("自动关闭游戏官方启动器") && generic.contains("选择启动器 EXE"));
+        let mut profile = GameProfile::new("wuthering", "鸣潮", root.0.join("wuthering"));
+        profile.launch_mode = "Direct".into();
+        app.persist_profile(profile).unwrap();
         app.open_settings("wuthering", SettingsView::Advanced);
         let wuthering = frames(&mut app);
+        assert!(
+            wuthering.contains("自动关闭游戏官方启动器")
+                && wuthering.split_whitespace().any(|word| word == "60"),
+            "{wuthering}"
+        );
         assert!(wuthering.contains("热重启等待时间"), "{wuthering}");
         assert!(wuthering.contains("10 秒"), "{wuthering}");
     }

@@ -7,7 +7,7 @@
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
-use launcher_core::preferences::GameProfile;
+use launcher_core::preferences::{GameProfile, LauncherClose};
 use launcher_core::quality::{EngineHost, QualityTier};
 use launcher_core::resources::PROXY_NAMES;
 use launcher_core::session::SessionPolicy;
@@ -99,6 +99,7 @@ pub struct SettingsForm {
     pub config_directory: String,
     pub deploy_engine_ini: bool,
     pub keep_deployment_on_exit: bool,
+    pub launcher_close: LauncherClose,
     pub deploy_only: bool,
     pub launch_only: bool,
     pub wuthering_restart_grace_seconds: Option<u64>,
@@ -127,6 +128,7 @@ impl SettingsForm {
             config_directory: String::new(),
             deploy_engine_ini: true,
             keep_deployment_on_exit: false,
+            launcher_close: LauncherClose::default(),
             deploy_only: false,
             launch_only: false,
             wuthering_restart_grace_seconds: None,
@@ -155,6 +157,7 @@ impl SettingsForm {
         form.config_directory = profile.config_dir.clone().unwrap_or_default();
         form.deploy_engine_ini = profile.deploy_engine_ini;
         form.keep_deployment_on_exit = profile.keep_deployment_on_exit;
+        form.launcher_close = profile.launcher_close.clone();
         form.deploy_only = profile.deploy_only;
         form.launch_only = profile.launch_only;
         form.wuthering_restart_grace_seconds = wuthering_restart_grace_seconds(profile);
@@ -223,7 +226,9 @@ impl SettingsForm {
             SettingsView::Quality => self.quality_paths(root).map(|_| ()),
             SettingsView::Engine => Ok(()),
             SettingsView::Paths => self.validate_paths(),
-            SettingsView::Advanced => self.changed_wuthering_restart_grace().map(|_| ()),
+            SettingsView::Advanced => self
+                .validate_launcher_close()
+                .and_then(|_| self.changed_wuthering_restart_grace().map(|_| ())),
         };
         self.error = result.err();
         self.error.is_none()
@@ -453,6 +458,8 @@ impl SettingsForm {
             original.settings.as_ref().cloned().unwrap_or_default() != self.settings;
         let render_changed = draft.render_executable != original.render_executable;
         let launch_changed = draft.launch_override != original.launch_override;
+        self.validate_launcher_close()?;
+        let close_changed = self.launcher_close != original.launcher_close;
         let recovery_changed = self.keep_deployment_on_exit != original.keep_deployment_on_exit;
         if self.launch_only && self.deploy_only {
             return Err("仅启动与仅部署不能同时开启".to_owned());
@@ -472,6 +479,7 @@ impl SettingsForm {
             || settings_changed
             || render_changed
             || launch_changed
+            || close_changed
             || recovery_changed
             || mode_changed
             || restart_grace.is_some()
@@ -505,6 +513,9 @@ impl SettingsForm {
         if launch_changed {
             updated.launch_override = draft.launch_override;
         }
+        if close_changed {
+            updated.launcher_close = self.launcher_close.clone();
+        }
         if recovery_changed {
             updated.keep_deployment_on_exit = self.keep_deployment_on_exit;
         }
@@ -525,6 +536,22 @@ impl SettingsForm {
             updated.config_dir = Some(directory.display().to_string());
         }
         *profile = updated;
+        Ok(())
+    }
+
+    fn validate_launcher_close(&self) -> Result<(), String> {
+        if self.launcher_close.enabled
+            && let Some(path) = &self.launcher_close.executable
+        {
+            let render = self
+                .draft_profile()
+                .and_then(|profile| crate::engine::render_path(&profile));
+            crate::engine::auto_close::validate_target(path, render.as_deref())
+                .map_err(|err| err.to_string())?;
+        }
+        if !LauncherClose::RANGE.contains(&self.launcher_close.seconds) {
+            return Err("关闭延迟须为 1–3600 秒。".to_owned());
+        }
         Ok(())
     }
 
@@ -1129,6 +1156,36 @@ mod tests {
         let reopened = SettingsForm::from_profile(SettingsView::Advanced, &reopened, None);
         assert!(reopened.deploy_only);
         assert!(!reopened.keep_deployment_on_exit);
+    }
+
+    #[test]
+    fn launcher_close_is_available_for_every_game_and_preserves_disabled_delay() {
+        let root = Path::new(".");
+        for (game, mode) in [
+            ("wuthering", "Direct"),
+            ("nte", "Direct"),
+            ("steam-1", "Steam"),
+            ("epic-1", "Epic"),
+            ("direct-1", "Direct"),
+        ] {
+            let mut profile = GameProfile::new(game, game, root.to_owned());
+            profile.launch_mode = mode.into();
+            let mut form = SettingsForm::from_profile(SettingsView::Advanced, &profile, None);
+            assert_eq!(form.launcher_close, LauncherClose::default());
+            for seconds in [0, 3601] {
+                form.launcher_close.seconds = seconds;
+                assert!(!form.validate(root));
+                assert!(form.apply_to_profile(&mut profile, root).is_err());
+            }
+            for enabled in [true, false] {
+                form.launcher_close.enabled = enabled;
+                form.launcher_close.seconds = 35;
+                form.apply_to_profile(&mut profile, root).unwrap();
+                let reopened = SettingsForm::from_profile(SettingsView::Advanced, &profile, None);
+                assert_eq!(form.launcher_close, reopened.launcher_close);
+                form = reopened;
+            }
+        }
     }
 
     #[test]

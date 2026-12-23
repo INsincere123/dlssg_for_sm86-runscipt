@@ -76,6 +76,8 @@ pub struct RunPlan {
     pub launch_executable: PathBuf,
     launch_kind: LaunchKind,
     official_launchers: Vec<PathBuf>,
+    close_delay: Option<std::time::Duration>,
+    close_executable: Option<PathBuf>,
     /// 发现尚未恢复的部署记录。
     pub adopted: bool,
     /// 渲染目录（资源与代理链接都落在这里）。
@@ -344,6 +346,11 @@ pub fn plan(profile: &GameProfile, paths: &PlatformPaths) -> Result<RunPlan> {
         adopted,
         launch_kind: launch.kind,
         official_launchers,
+        close_executable: profile.launcher_close.executable.clone(),
+        close_delay: (profile.launcher_close.enabled
+            && launcher_core::preferences::LauncherClose::RANGE
+                .contains(&profile.launcher_close.seconds))
+        .then(|| std::time::Duration::from_secs(profile.launcher_close.seconds)),
         launch_executable: launch.executable,
         render_executable: render_executable.clone(),
         render_directory: render_directory.clone(),
@@ -1198,29 +1205,39 @@ pub fn publish_startup_phase(root: &Path, game_id: &str, phase: &str, message: &
     let _ = launcher_win::ipc::write_status(&path, &status);
 }
 
+pub(crate) mod auto_close;
+
 fn monitor_game(
+    plan: &RunPlan,
     machine: &mut SessionMachine,
     spec: &SessionSpec,
     probe: &dyn launcher_core::ops::ProcessProbe,
     cancelled: &dyn Fn() -> Result<bool>,
     mut log: impl FnMut(&str),
 ) -> Result<SessionOutcome> {
-    launcher_core::session::run_session_with_events(
+    let mut timer = plan.close_delay.map(auto_close::Timer::new);
+    launcher_core::session::run_session_observed(
         machine,
         spec,
         probe,
         &launcher_win::SystemClock,
         &std::thread::sleep,
         cancelled,
-        |event| match event {
-            RestartEvent::Waiting(grace) => log(&format!(
-                "游戏进程已退出，等待热重启（{} 秒）",
-                grace.as_secs()
-            )),
-            RestartEvent::Resumed(count) => {
-                log(&format!("检测到热重启，继续监控（第 {count} 次）"))
+        |entries, event| {
+            if let Some(timer) = timer.as_mut() {
+                timer.poll(plan, spec, entries, cancelled, &mut log);
             }
-            RestartEvent::Expired => log("热重启等待结束，未检测到游戏进程"),
+            let Some(event) = event else { return };
+            match event {
+                RestartEvent::Waiting(grace) => log(&format!(
+                    "游戏进程已退出，等待热重启（{} 秒）",
+                    grace.as_secs()
+                )),
+                RestartEvent::Resumed(count) => {
+                    log(&format!("检测到热重启，继续监控（第 {count} 次）"))
+                }
+                RestartEvent::Expired => log("热重启等待结束，未检测到游戏进程"),
+            }
         },
     )
 }
@@ -1499,6 +1516,7 @@ pub fn execute(
                 std::time::SystemTime::now(),
             );
             let outcome = monitor_game(
+                plan,
                 &mut machine,
                 &spec,
                 &probe,
@@ -1886,6 +1904,7 @@ pub fn execute(
                         );
                         let tracker = launcher_win::WinProcessTracker::new(targets.clone());
                         monitor_game(
+                            plan,
                             &mut machine,
                             &spec,
                             &tracker,
@@ -2159,6 +2178,74 @@ mod tests {
         assert!(
             launcher_targets("Epic", &render, Some(&bootstrap), Some("launcher.exe")).is_empty()
         );
+    }
+
+    #[test]
+    fn default_close_tracks_entry_and_explicit_target_never_falls_back() {
+        let (sandbox, game, _, paths) = fixture("close-follow");
+        let mut profile = profile(&game);
+        profile.launcher_close.enabled = true;
+        for file in [
+            "launcher.exe",
+            "3.1.0.1/launcher_main.exe",
+            "3.1.0.1/launcher_updater.exe",
+            "NTELauncher.exe",
+            "NTELauncher/NTEGame.exe",
+            "Custom.exe",
+            "Separate.exe",
+        ] {
+            write(&sandbox.0, file, b"MZ");
+        }
+        let resolve =
+            |profile: &GameProfile| auto_close::close_paths(&plan(profile, &paths).unwrap());
+        let boot = sandbox.0.join("launcher.exe");
+        profile.launch_override = Some(boot.display().to_string());
+        let close = resolve(&profile).unwrap();
+        assert_eq!(close.len(), 2);
+        assert!(close.contains(&boot));
+        assert!(close.contains(&sandbox.0.join("3.1.0.1/launcher_main.exe")));
+        profile.deploy_engine_ini = false;
+        profile.id = "nte".into();
+        profile.launch_override = Some(sandbox.0.join("NTELauncher.exe").display().to_string());
+        assert!(
+            resolve(&profile)
+                .unwrap()
+                .contains(&sandbox.0.join("NTELauncher/NTEGame.exe"))
+        );
+        profile.id = "direct-custom".into();
+        let custom = sandbox.0.join("Custom.exe");
+        profile.launch_override = Some(custom.display().to_string());
+        assert_eq!(resolve(&profile).unwrap(), std::slice::from_ref(&custom));
+        let separate = sandbox.0.join("Separate.exe");
+        profile.launcher_close.executable = Some(separate.clone());
+        assert_eq!(resolve(&profile).unwrap(), [separate]);
+        profile.launcher_close.executable = Some(sandbox.0.join("Missing.exe"));
+        assert!(resolve(&profile).is_err());
+        profile.launcher_close.executable = None;
+        profile.launch_override = None;
+        profile.launch_executable = Some(custom.display().to_string());
+        assert_eq!(resolve(&profile).unwrap(), [custom]);
+        profile.launch_executable = None;
+        assert!(resolve(&profile).unwrap().is_empty());
+        profile.launch_override = Some(render_path(&profile).unwrap().display().to_string());
+        assert!(resolve(&profile).is_err());
+    }
+
+    #[test]
+    fn automatic_launcher_close_is_opt_in_and_independent_of_deployment() {
+        let (_sandbox, game, _, paths) = fixture("launcher-close");
+        let mut profile = profile(&game);
+        assert_eq!(plan(&profile, &paths).unwrap().close_delay, None);
+        profile.launcher_close.enabled = true;
+        profile.launcher_close.seconds = 23;
+        for (launch, deploy) in [(false, false), (true, false), (false, true)] {
+            profile.launch_only = launch;
+            profile.deploy_only = deploy;
+            assert_eq!(
+                plan(&profile, &paths).unwrap().close_delay,
+                Some(std::time::Duration::from_secs(23))
+            );
+        }
     }
 
     #[test]
@@ -2621,6 +2708,65 @@ mod tests {
         std::fs::remove_file(root.join("bin/version.dll")).expect("删代理");
         let error = plan(&profile(&game), &paths).expect_err("缺代理应拒绝");
         assert!(error.to_string().contains("bin"), "{error}");
+    }
+
+    #[test]
+    fn close_target_is_independent_of_platform_and_render_paths() {
+        use crate::settings_form::{SettingsForm, SettingsView};
+        let (sandbox, game, root, paths) = fixture("close-exe");
+        write(&sandbox.0, "VendorLauncher.exe", b"MZ");
+        write(&sandbox.0, "Steam.exe", b"MZ");
+        let target = sandbox.0.join("VendorLauncher.exe");
+        for (mode, id) in [
+            ("Steam", "steam-42"),
+            ("Epic", "epic-42"),
+            ("Direct", "direct-42"),
+        ] {
+            let mut game_profile = profile(&game);
+            game_profile.id = id.into();
+            game_profile.deploy_engine_ini = false;
+            game_profile.launch_mode = mode.into();
+            if mode == "Steam" {
+                game_profile.app_id = Some("42".into());
+                game_profile.launch_executable =
+                    Some(sandbox.0.join("Steam.exe").display().to_string());
+            }
+            if mode == "Epic" {
+                game_profile.epic_app_name = Some("Test".into());
+            }
+            let before = plan(&game_profile, &paths).unwrap();
+            assert!(auto_close::close_paths(&before).unwrap().is_empty());
+            let mut form = SettingsForm::from_profile(SettingsView::Advanced, &game_profile, None);
+            form.launcher_close.enabled = true;
+            form.launcher_close.executable = Some(target.clone());
+            form.apply_to_profile(&mut game_profile, &root).unwrap();
+            let after = plan(&game_profile, &paths).unwrap();
+            assert_eq!(
+                auto_close::close_paths(&after).unwrap(),
+                std::slice::from_ref(&target)
+            );
+            assert_eq!(after.close_delay, Some(std::time::Duration::from_secs(60)));
+            assert_eq!(after.launch_executable, before.launch_executable);
+            assert_eq!(after.launch_uri, before.launch_uri);
+            assert_eq!(after.official_launchers, before.official_launchers);
+            form.launcher_close.executable = Some(after.render_executable);
+            assert!(!form.validate(&root));
+            for name in [
+                "Steam.exe",
+                "EpicGamesLauncher.exe",
+                "launcher_updater.exe",
+                "DlssgLauncher.exe",
+            ] {
+                write(&sandbox.0, name, b"MZ");
+                form.launcher_close.executable = Some(sandbox.0.join(name));
+                assert!(!form.validate(&root), "{name}");
+            }
+            let mut reopened =
+                SettingsForm::from_profile(SettingsView::Advanced, &game_profile, None);
+            reopened.launcher_close.executable = None;
+            reopened.apply_to_profile(&mut game_profile, &root).unwrap();
+            assert!(game_profile.launcher_close.executable.is_none());
+        }
     }
 
     #[test]

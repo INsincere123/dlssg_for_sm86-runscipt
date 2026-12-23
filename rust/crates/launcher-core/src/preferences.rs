@@ -17,6 +17,30 @@ use crate::error::{Error, Result};
 /// 当前 schema 版本。
 pub const SCHEMA_VERSION: u32 = 1;
 
+/// 每个游戏独立保存，关闭开关后仍记住延迟。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LauncherClose {
+    pub enabled: bool,
+    pub seconds: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executable: Option<PathBuf>,
+}
+
+impl Default for LauncherClose {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            seconds: 60,
+            executable: None,
+        }
+    }
+}
+
+impl LauncherClose {
+    pub const RANGE: std::ops::RangeInclusive<u64> = 1..=3600;
+}
+
 /// 一个已添加的游戏。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameProfile {
@@ -70,6 +94,8 @@ pub struct GameProfile {
     /// 已核验的游戏会话结束后保留部署，供手动恢复。
     #[serde(default)]
     pub keep_deployment_on_exit: bool,
+    #[serde(default)]
+    pub launcher_close: LauncherClose,
     /// 仅部署并等待手动启动，不调用任何自动启动入口。
     #[serde(default)]
     pub deploy_only: bool,
@@ -125,6 +151,7 @@ impl GameProfile {
             deploy_engine_ini: true,
             session_policy: None,
             keep_deployment_on_exit: false,
+            launcher_close: LauncherClose::default(),
             deploy_only: false,
             launch_only: false,
             render_executable: None,
@@ -364,6 +391,7 @@ mod tests {
         assert_eq!(game.quality_tier, "Tier2");
         assert_eq!(game.proxy_index, 1);
         assert!(!game.deploy_only);
+        assert_eq!(game.launcher_close, LauncherClose::default());
         assert!(game.app_id.is_none(), "缺 app_id 用 None");
         assert!(
             game.render_executable.is_none(),
@@ -378,6 +406,11 @@ mod tests {
         let mut game = GameProfile::new("wuthering", "鸣潮", PathBuf::from(r"D:\Games\WuWa"));
         game.app_id = Some("4356430".to_owned());
         game.deploy_only = true;
+        game.launcher_close = LauncherClose {
+            enabled: true,
+            seconds: 42,
+            executable: Some(PathBuf::from(r"D:\vendor\ClientLauncher.exe")),
+        };
         game.render_executable =
             Some(r"Client\Binaries\Win64\Client-Win64-Shipping.exe".to_owned());
         preferences.upsert(game);
@@ -385,6 +418,14 @@ mod tests {
         let loaded = load(&path).expect("读取");
         assert_eq!(loaded.games[0].app_id.as_deref(), Some("4356430"));
         assert!(loaded.games[0].deploy_only);
+        assert_eq!(
+            loaded.games[0].launcher_close,
+            LauncherClose {
+                enabled: true,
+                seconds: 42,
+                executable: Some(PathBuf::from(r"D:\vendor\ClientLauncher.exe")),
+            }
+        );
         assert_eq!(
             loaded.games[0].render_executable.as_deref(),
             Some(r"Client\Binaries\Win64\Client-Win64-Shipping.exe")

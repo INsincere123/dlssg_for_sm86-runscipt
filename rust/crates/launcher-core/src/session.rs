@@ -444,6 +444,23 @@ pub fn run_session_with_events(
     cancelled: &dyn Fn() -> Result<bool>,
     mut notify: impl FnMut(RestartEvent),
 ) -> Result<SessionOutcome> {
+    run_session_observed(machine, spec, probe, clock, sleep, cancelled, |_, event| {
+        if let Some(event) = event {
+            notify(event);
+        }
+    })
+}
+
+/// 共用本轮已核验的快照，避免为附加动作增加轮询线程。
+pub fn run_session_observed(
+    machine: &mut SessionMachine,
+    spec: &SessionSpec,
+    probe: &dyn ProcessProbe,
+    clock: &dyn crate::ops::Clock,
+    sleep: &dyn Fn(Duration),
+    cancelled: &dyn Fn() -> Result<bool>,
+    mut notify: impl FnMut(&[ProcessEntry], Option<RestartEvent>),
+) -> Result<SessionOutcome> {
     let mut path_recheck_remaining = PROCESS_PATH_RECHECK_WINDOW;
     loop {
         let processes = probe.list()?;
@@ -467,14 +484,17 @@ pub fn run_session_with_events(
         let now = clock.now();
         let waiting = matches!(machine.state, State::RestartGrace { .. });
         let outcome = machine.update(running, now);
-        if let SessionPolicy::HotRestart { grace } = spec.policy {
+        let event = if let SessionPolicy::HotRestart { grace } = spec.policy {
             match (waiting, &machine.state) {
-                (false, State::RestartGrace { .. }) => notify(RestartEvent::Waiting(grace)),
-                (true, State::Running) => notify(RestartEvent::Resumed(machine.restarts())),
-                (true, _) if outcome.is_some() => notify(RestartEvent::Expired),
-                _ => {}
+                (false, State::RestartGrace { .. }) => Some(RestartEvent::Waiting(grace)),
+                (true, State::Running) => Some(RestartEvent::Resumed(machine.restarts())),
+                (true, _) if outcome.is_some() => Some(RestartEvent::Expired),
+                _ => None,
             }
-        }
+        } else {
+            None
+        };
+        notify(&processes, event);
         if let Some(outcome) = outcome {
             return Ok(outcome);
         }
