@@ -4,7 +4,7 @@
 //! 供验收脚本测量内存与冷启动。
 
 use eframe::egui;
-use launcher_core::preferences::{GameProfile, Preferences};
+use launcher_core::preferences::{GameProfile, LaunchWindowMode, Preferences};
 use launcher_core::quality::EngineHost;
 use launcher_core::session::WUTHERING_RESTART_GRACE_SECONDS;
 use std::path::{Path, PathBuf};
@@ -131,7 +131,7 @@ pub struct LauncherApp {
     settings: Option<crate::settings_form::SettingsForm>,
     /// 偏好文件路径，保存时用。
     preferences_path: Option<std::path::PathBuf>,
-    auto_hide: bool,
+    launch_window_mode: LaunchWindowMode,
     restore_window_position: Option<[i32; 2]>,
     window_position: Option<[i32; 2]>,
     /// 单实例"再来一次"的激活事件：收到信号就把窗口叫到最前。
@@ -192,7 +192,7 @@ impl LauncherApp {
     pub fn with_preferences(mut self, path: Option<std::path::PathBuf>) -> Self {
         self.preferences_path = path;
         if let Ok(preferences) = self.preferences() {
-            self.auto_hide = preferences.auto_hide;
+            self.launch_window_mode = preferences.launch_window_mode;
             self.restore_window_position = preferences.window_position;
         }
         self
@@ -252,7 +252,7 @@ impl LauncherApp {
             first_frame_ms: None,
             settings: None,
             preferences_path: None,
-            auto_hide: Preferences::default().auto_hide,
+            launch_window_mode: LaunchWindowMode::default(),
             restore_window_position: None,
             window_position: None,
             activation: None,
@@ -479,17 +479,22 @@ impl LauncherApp {
                 if ui.button("关于").clicked() {
                     self.show_about = true;
                 }
-                let mut auto_hide = self.auto_hide;
+                let label = match self.launch_window_mode {
+                    LaunchWindowMode::Hide => "自动隐藏",
+                    LaunchWindowMode::Minimize => "自动最小化",
+                    LaunchWindowMode::Stay => "不隐藏",
+                };
                 if ui
-                    .checkbox(&mut auto_hide, "自动隐藏")
-                    .on_hover_text("游戏启动后，启动器自动进入后台")
-                    .changed()
+                    .add_sized([96.0, ui.spacing().interact_size.y], egui::Button::new(label))
+                    .on_hover_text("点击切换游戏启动后的窗口行为：自动隐藏到托盘 → 自动最小化到任务栏 → 不隐藏")
+                    .clicked()
                 {
+                    let next = self.launch_window_mode.next();
                     match self.update_preferences(|preferences| {
-                        preferences.auto_hide = auto_hide;
+                        preferences.launch_window_mode = next;
                         Ok(())
                     }) {
-                        Ok(()) => self.auto_hide = auto_hide,
+                        Ok(()) => self.launch_window_mode = next,
                         Err(error) => self.view.notice = error,
                     }
                 }
@@ -3277,12 +3282,18 @@ impl eframe::App for LauncherApp {
             } else if close {
                 self.save_window_position();
             }
-        } else if let Some(host) = self.tray_host
-            && self.auto_hide
-            && auto_park
-            && self.park_blocker().is_none()
-        {
-            self.exit_to_tray(host, false);
+        } else if auto_park && self.park_blocker().is_none() {
+            match self.launch_window_mode {
+                LaunchWindowMode::Hide => {
+                    if let Some(host) = self.tray_host {
+                        self.exit_to_tray(host, false);
+                    }
+                }
+                LaunchWindowMode::Minimize => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true))
+                }
+                LaunchWindowMode::Stay => {}
+            }
         }
 
         if !ctx.input(|input| input.viewport().minimized == Some(true)) {

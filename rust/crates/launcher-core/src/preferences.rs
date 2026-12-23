@@ -141,6 +141,41 @@ pub struct GpuPreference {
     pub target_name: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchWindowMode {
+    #[default]
+    Hide,
+    Minimize,
+    Stay,
+}
+
+impl LaunchWindowMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Hide => Self::Minimize,
+            Self::Minimize => Self::Stay,
+            Self::Stay => Self::Hide,
+        }
+    }
+}
+
+fn read_window_mode<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<LaunchWindowMode, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Saved {
+        Mode(LaunchWindowMode),
+        Legacy(bool),
+    }
+    Ok(match Saved::deserialize(d)? {
+        Saved::Mode(mode) => mode,
+        Saved::Legacy(true) => LaunchWindowMode::Hide,
+        Saved::Legacy(false) => LaunchWindowMode::Stay,
+    })
+}
+
 /// 偏好文件内容。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preferences {
@@ -151,9 +186,9 @@ pub struct Preferences {
     pub version: u32,
     #[serde(default)]
     pub games: Vec<GameProfile>,
-    /// 自动启动确认后将主窗口收进托盘。
-    #[serde(default = "default_true")]
-    pub auto_hide: bool,
+    /// 自动启动确认后的窗口行为，兼容旧版布尔开关。
+    #[serde(default, alias = "auto_hide", deserialize_with = "read_window_mode")]
+    pub launch_window_mode: LaunchWindowMode,
     /// 主窗口普通状态的屏幕坐标（物理像素）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_position: Option<[i32; 2]>,
@@ -172,7 +207,7 @@ impl Default for Preferences {
             version: SCHEMA_VERSION,
             launcher_root: None,
             games: Vec::new(),
-            auto_hide: true,
+            launch_window_mode: LaunchWindowMode::Hide,
             window_position: None,
             gpu: None,
         }
@@ -258,11 +293,35 @@ mod tests {
     }
 
     #[test]
+    fn launch_window_modes_cycle_migrate_and_persist() {
+        use LaunchWindowMode::*;
+        for (json, expected) in [
+            ("{}", Hide),
+            (r#"{"auto_hide":true}"#, Hide),
+            (r#"{"auto_hide":false}"#, Stay),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<Preferences>(json)
+                    .unwrap()
+                    .launch_window_mode,
+                expected
+            );
+        }
+        let mut prefs = Preferences::default();
+        for expected in [Minimize, Stay, Hide] {
+            prefs.launch_window_mode = prefs.launch_window_mode.next();
+            let json = serde_json::to_string(&prefs).unwrap();
+            prefs = serde_json::from_str(&json).unwrap();
+            assert_eq!(prefs.launch_window_mode, expected);
+        }
+    }
+
+    #[test]
     fn missing_file_means_empty_preferences() {
         let path = scratch("missing");
         let preferences = load(&path).expect("读取");
         assert!(preferences.games.is_empty());
-        assert!(preferences.auto_hide);
+        assert_eq!(preferences.launch_window_mode, LaunchWindowMode::Hide);
         assert_eq!(preferences.version, SCHEMA_VERSION);
     }
 
@@ -270,7 +329,7 @@ mod tests {
     fn save_then_load_round_trips_and_leaves_no_temp() {
         let path = scratch("round-trip");
         let mut preferences = Preferences {
-            auto_hide: false,
+            launch_window_mode: LaunchWindowMode::Stay,
             window_position: Some([-800, 120]),
             ..Default::default()
         };
@@ -298,7 +357,7 @@ mod tests {
         .expect("写");
         let preferences = load(&path).expect("读取");
         assert_eq!(preferences.games.len(), 1);
-        assert!(preferences.auto_hide);
+        assert_eq!(preferences.launch_window_mode, LaunchWindowMode::Hide);
         let game = &preferences.games[0];
         assert_eq!(game.launch_mode, "Steam", "缺失字段用默认值");
         assert_eq!(game.engine_host, "none");
